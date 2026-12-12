@@ -170,6 +170,54 @@ pub fn resource_docs(public_url: &str) -> Value {
             // An example request
             json!({ "model": "claude-opus-5-5", "max_tokens": 1024, "messages": [{ "role": "user", "content": "What is an OBP Consumer?" }] }),
         ),
+        // POST /gatey/v1/messages/count_tokens
+        with_request_body(
+            // The doc
+            resource_doc(
+                // The handler's name
+                "countMessageTokens",
+                // The verb
+                "POST",
+                // The path after the prefix
+                "/messages/count_tokens",
+                // The title
+                "Count Message Tokens",
+                // What it does
+                "Counts the input tokens of a request for Anthropic's Messages API, for a request that names no bank. The body is the same as for Create Message, and Anthropic's answer is passed on unchanged. No model is called. Send your OBP access token as `Authorization: Bearer <OBP access token>`. Gatey asks Anthropic with its own API key, and your OBP token is never passed on.\n\nYou need the Role CanUseGatey at `SYS`. A token count costs nothing, so no limit is checked and nothing is added to your counters. See the Glossary item Gatey: Model Calls.",
+                // An example answer
+                json!({ "input_tokens": 14 }),
+                // The errors it can give
+                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE],
+                // Its tags
+                &["Gatey", "Model Calls"],
+            ),
+            // An example request
+            json!({ "model": "claude-opus-5-5", "messages": [{ "role": "user", "content": "What is an OBP Consumer?" }] }),
+        ),
+        // POST /gatey/v1/banks/BANK_ID/messages/count_tokens
+        with_request_body(
+            // The doc
+            resource_doc(
+                // The handler's name
+                "countMessageTokensAtBank",
+                // The verb
+                "POST",
+                // The path after the prefix
+                "/banks/BANK_ID/messages/count_tokens",
+                // The title
+                "Count Message Tokens at Bank",
+                // What it does
+                "Counts the input tokens of a request for Anthropic's Messages API, for a request about the bank BANK_ID. The body is the same as for Create Message at Bank, and Anthropic's answer is passed on unchanged. No model is called. Send your OBP access token as `Authorization: Bearer <OBP access token>`. Gatey asks Anthropic with its own API key, and your OBP token is never passed on.\n\nYou need the Role CanUseGatey at BANK_ID. A Role held at `SYS` does not cover a bank. A token count costs nothing, so no limit is checked and nothing is added to your counters. See the Glossary item Gatey: Model Calls.",
+                // An example answer
+                json!({ "input_tokens": 14 }),
+                // The errors it can give
+                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::INVALID_BANK_ID, errors::BANK_NOT_FOUND],
+                // Its tags
+                &["Gatey", "Model Calls"],
+            ),
+            // An example request
+            json!({ "model": "claude-opus-5-5", "messages": [{ "role": "user", "content": "What is an OBP Consumer?" }] }),
+        ),
         // GET /gatey/v1/resource-docs
         resource_doc(
             // The handler's name
@@ -249,7 +297,7 @@ pub fn glossary() -> Value {
             // Its title
             "Gatey: Model Calls",
             // Its text
-            "Gatey calls models for apps and agents. Today it calls Anthropic's models, in the shape of Anthropic's Messages API. POST /gatey/v1/messages is for requests that name no bank. POST /gatey/v1/banks/BANK_ID/messages is for requests about one bank. The request and the answer pass through unchanged, streamed or whole. The caller sends their own OBP access token. Gatey calls the model with its own Anthropic API key, so callers need no key, and their OBP token never leaves Gatey.\n\nBefore each call Gatey asks OBP-API whether the caller holds CanUseGatey at that bank (or at SYS), and which limits apply. Gatey counts tokens itself, in Redis, per minute, hour, day and calendar month (UTC). Input, cache and output tokens all count. A call is refused when a limit is already reached, so one call can take a counter past its value. A limit can also say how many answers may be streamed at the same time. Gatey does not count cost yet, so it refuses a call when a cost limit applies, rather than risk going past it. Every call is logged with its Consumer, bank, model and tokens.",
+            "Gatey calls models for apps and agents. Today it calls Anthropic's models, in the shape of Anthropic's Messages API. POST /gatey/v1/messages is for requests that name no bank. POST /gatey/v1/banks/BANK_ID/messages is for requests about one bank. The request and the answer pass through unchanged, streamed or whole. The caller sends their own OBP access token. Gatey calls the model with its own Anthropic API key, so callers need no key, and their OBP token never leaves Gatey.\n\nBefore each call Gatey asks OBP-API whether the caller holds CanUseGatey at that bank (or at SYS), and which limits apply. Gatey counts tokens itself, in Redis, per minute, hour, day and calendar month (UTC). Input, cache and output tokens all count. A call is refused when a limit is already reached, so one call can take a counter past its value. A limit can also say how many answers may be streamed at the same time. Gatey does not count cost yet, so it refuses a call when a cost limit applies, rather than risk going past it. Every call is logged with its Consumer, bank, model and tokens.\n\nTo count a request's input tokens without calling a model, use POST /gatey/v1/messages/count_tokens (or the same under /gatey/v1/banks/BANK_ID/). It needs CanUseGatey like a model call, but it costs nothing, so no limit is checked or counted. An app using an Anthropic SDK can call Gatey by setting the SDK's base URL to Gatey's address followed by /gatey, and sending its OBP access token as the bearer token.",
         ),
     ];
     // The whole answer, as OBP-API gives its Glossary

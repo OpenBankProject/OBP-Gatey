@@ -6,7 +6,7 @@
 //!
 //! `GET /monitoring/log-cache/LEVEL` (LEVEL one of trace, debug, info, warning, error, all) returns Gatey's recent log lines, newest first, as `{"entries": [{"level", "message", "timestamp"}]}`. Each message is the JSON line Gatey wrote to its standard output. `GET /monitoring/telemetry` returns how Gatey is running, in the shape of OBP-API's `GET /obp/v7.0.0/management/telemetry`.
 //!
-//! There is no sign-in, so that a monitor on the same machine can read them without an OBP token, as it reads OBP-Bank-Node. So the endpoints have a listener of their own, which binds only to a loopback address (`GATEY_MONITORING_BIND`, for example `127.0.0.1:8096`), never to Gatey's public port: only programs on the same machine can read them. Like OBP-API's Telemetry, nothing here records who made a call.
+//! There is no sign-in, so that a monitor on the same machine can read them without an OBP token, as it reads OBP-Bank-Node. So the endpoints have a listener of their own, which binds only to a loopback address (`GATEY_MONITORING_BIND`, for example `127.0.0.1:8098`), never to Gatey's public port: only programs on the same machine can read them. Like OBP-API's Telemetry, nothing here records who made a call.
 
 // Ordered lists of lines, and the timers by name and tags.
 use std::collections::{HashMap, VecDeque};
@@ -400,13 +400,13 @@ pub fn router() -> Router {
 
 /// Bind the monitoring listener, refusing any address but a loopback one: the endpoints have no sign-in.
 pub async fn bind(address: &str) -> anyhow::Result<tokio::net::TcpListener> {
-    // The address from GATEY_MONITORING_BIND, such as 127.0.0.1:8096.
+    // The address from GATEY_MONITORING_BIND, such as 127.0.0.1:8098.
     let addr: SocketAddr = address.parse().with_context(|| format!("invalid GATEY_MONITORING_BIND: {address}"))?;
     // Only this machine may read the endpoints.
     if !addr.ip().is_loopback() {
         // Say why, and what to give instead.
         anyhow::bail!(
-            "GATEY_MONITORING_BIND must be a loopback address such as 127.0.0.1:8096, not {addr}: the monitoring endpoints have no sign-in, so only programs on this machine may read them"
+            "GATEY_MONITORING_BIND must be a loopback address such as 127.0.0.1:8098, not {addr}: the monitoring endpoints have no sign-in, so only programs on this machine may read them"
         );
     }
     // The listener.

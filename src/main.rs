@@ -122,6 +122,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/gatey/v1/messages", post(messages::post_messages).layer(DefaultBodyLimit::max(MAX_MODEL_REQUEST_BYTES)))
         // A model call about one bank
         .route("/gatey/v1/banks/:bank_id/messages", post(messages::post_messages_at_bank).layer(DefaultBodyLimit::max(MAX_MODEL_REQUEST_BYTES)))
+        // Count the input tokens of a request that names no bank, as Anthropic's count_tokens does; the same body size as a model call
+        .route("/gatey/v1/messages/count_tokens", post(messages::post_count_tokens).layer(DefaultBodyLimit::max(MAX_MODEL_REQUEST_BYTES)))
+        // Count the input tokens of a request about one bank
+        .route("/gatey/v1/banks/:bank_id/messages/count_tokens", post(messages::post_count_tokens_at_bank).layer(DefaultBodyLimit::max(MAX_MODEL_REQUEST_BYTES)))
         // Gatey's Resource Docs
         .route("/gatey/v1/resource-docs", get(get_resource_docs))
         // Gatey's Glossary

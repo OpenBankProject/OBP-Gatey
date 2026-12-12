@@ -1,7 +1,8 @@
-// Model calls: POST /gatey/v1/messages and POST /gatey/v1/banks/{bank_id}/messages.
+// Model calls: POST /gatey/v1/messages and POST /gatey/v1/banks/{bank_id}/messages, and token counts: POST /gatey/v1/messages/count_tokens and POST /gatey/v1/banks/{bank_id}/messages/count_tokens.
 // The body is a request for Anthropic's Messages API, passed on unchanged with Gatey's own Anthropic API key. The caller's OBP token never leaves Gatey.
 // Before the call Gatey asks OBP-API whether the caller may use Gatey at that bank, and checks the limits that apply to the model asked for.
 // After the call it adds the tokens Anthropic reports to the counters. A streamed answer is passed on as it arrives, and its tokens are read from the stream.
+// A token count calls no model and costs nothing, so it needs CanUseGatey but checks and counts no limit.
 
 // Shared ownership of the state
 use std::sync::Arc;
@@ -318,23 +319,8 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
         model,
     };
 
-    // The caller's API version, if sent; otherwise Gatey's
-    let anthropic_version = headers.get("anthropic-version").and_then(|value| value.to_str().ok()).unwrap_or(&state.settings.anthropic_version).to_string();
-    // Build the call to Anthropic with Gatey's key; the caller's Authorization header is not passed on
-    let mut anthropic_request = state.model_client.post(format!("{}/v1/messages", state.settings.anthropic_url))
-        // Gatey's key
-        .header("x-api-key", anthropic_api_key)
-        // The API version
-        .header("anthropic-version", anthropic_version)
-        // The body is JSON
-        .header(header::CONTENT_TYPE, "application/json")
-        // The body exactly as the caller sent it
-        .body(body);
-    // Pass on the caller's beta features, if any
-    if let Some(betas) = headers.get("anthropic-beta") {
-        // As sent
-        anthropic_request = anthropic_request.header("anthropic-beta", betas.clone());
-    }
+    // Build the call to Anthropic's Messages API with Gatey's key
+    let anthropic_request = anthropic_post(state, headers, "/v1/messages", anthropic_api_key, body);
     // Make the call
     let anthropic_response = match anthropic_request.send().await {
         // Anthropic answered (perhaps with an error, which is passed on)
@@ -387,22 +373,125 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
         // Pass the answer on unchanged
         Body::from(answer)
     };
-    // Build the answer with Anthropic's status
+    // Build the answer with Anthropic's status, content type and request id
+    let mut response = passed_on_response(status, body, content_type, request_id);
+    // Tell proxies not to hold back a stream
+    response.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
+    // Done
+    response
+}
+
+// A call to Anthropic at a path such as /v1/messages, with Gatey's key; the caller's Authorization header is never passed on
+fn anthropic_post(state: &AppState, headers: &HeaderMap, path: &str, anthropic_api_key: &str, body: Bytes) -> reqwest::RequestBuilder {
+    // The caller's API version, if sent; otherwise Gatey's
+    let anthropic_version = headers.get("anthropic-version").and_then(|value| value.to_str().ok()).unwrap_or(&state.settings.anthropic_version).to_string();
+    // The call, with Gatey's key
+    let anthropic_request = state.model_client.post(format!("{}{path}", state.settings.anthropic_url))
+        // Gatey's key
+        .header("x-api-key", anthropic_api_key)
+        // The API version
+        .header("anthropic-version", anthropic_version)
+        // The body is JSON
+        .header(header::CONTENT_TYPE, "application/json")
+        // The body exactly as the caller sent it
+        .body(body);
+    // Pass on the caller's beta features, if any
+    match headers.get("anthropic-beta") {
+        // As sent
+        Some(betas) => anthropic_request.header("anthropic-beta", betas.clone()),
+        // None sent
+        None => anthropic_request,
+    }
+}
+
+// An answer passed on from Anthropic: its status and body, with its content type and request id when it gave them
+fn passed_on_response(status: StatusCode, body: Body, content_type: Option<HeaderValue>, request_id: Option<HeaderValue>) -> Response {
+    // The status and body
     let mut response = (status, body).into_response();
     // With Anthropic's content type
     if let Some(content_type) = content_type {
         // As Anthropic sent it
         response.headers_mut().insert(header::CONTENT_TYPE, content_type);
     }
-    // With Anthropic's request id
+    // With Anthropic's request id, which helps when asking Anthropic about a call
     if let Some(request_id) = request_id {
         // As Anthropic sent it
         response.headers_mut().insert("request-id", request_id);
     }
-    // Tell proxies not to hold back a stream
-    response.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
     // Done
     response
+}
+
+// POST /gatey/v1/messages/count_tokens: count the input tokens of a request that names no bank, checked at SYS
+pub async fn post_count_tokens(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    // The same as at a bank, for SYS
+    count_tokens_at_bank(&state, &headers, caller::SYSTEM_BANK_ID, body).await
+}
+
+// POST /gatey/v1/banks/{bank_id}/messages/count_tokens: count the input tokens of a request about one bank
+pub async fn post_count_tokens_at_bank(State(state): State<Arc<AppState>>, Path(bank_id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    // Check and count for this bank
+    count_tokens_at_bank(&state, &headers, &bank_id, body).await
+}
+
+// Check the caller, then pass the request to Anthropic's token counting; no model is called, so no limit is checked or counted
+async fn count_tokens_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, body: Bytes) -> Response {
+    // Who is calling and what they may do here; an answer is an error to give back as it is
+    let access = match checked_access(state, headers, bank_id).await {
+        // Known
+        Ok(access) => access,
+        // Not known: give back the error
+        Err(error_answer) => return error_answer,
+    };
+    // The Role CanUseGatey is needed here, as for a model call
+    if !access.can_use_gatey {
+        // Refuse
+        return error_response(StatusCode::FORBIDDEN, errors::CANNOT_USE_GATEY);
+    }
+    // Gatey's Anthropic key, or no token counts either
+    let Some(anthropic_api_key) = state.settings.anthropic_api_key.as_deref() else {
+        // Say the operator has not set it up
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, errors::MODELS_NOT_SET_UP);
+    };
+    // The request must be JSON naming a model, as for a model call
+    let names_a_model = serde_json::from_slice::<Value>(&body).ok().is_some_and(|request| request.get("model").and_then(Value::as_str).is_some());
+    // Otherwise it is refused here, not by Anthropic
+    if !names_a_model {
+        // Say the body is wrong
+        return error_response(StatusCode::BAD_REQUEST, errors::INVALID_REQUEST_BODY);
+    }
+    // Make the call to Anthropic's token counting with Gatey's key
+    let anthropic_response = match anthropic_post(state, headers, "/v1/messages/count_tokens", anthropic_api_key, body).send().await {
+        // Anthropic answered (perhaps with an error, which is passed on)
+        Ok(anthropic_response) => anthropic_response,
+        // Anthropic could not be reached
+        Err(error) => {
+            // Note why
+            tracing::warn!("Could not reach the Anthropic API to count tokens: {error}");
+            // Say so
+            return error_response(StatusCode::BAD_GATEWAY, errors::MODELS_UNAVAILABLE);
+        }
+    };
+    // Anthropic's status, as an axum status
+    let status = StatusCode::from_u16(anthropic_response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Anthropic's content type, to pass on
+    let content_type = anthropic_response.headers().get(header::CONTENT_TYPE).cloned();
+    // Anthropic's request id, to pass on
+    let request_id = anthropic_response.headers().get("request-id").cloned();
+    // The whole answer, which is small
+    let answer = match anthropic_response.bytes().await {
+        // Read
+        Ok(answer) => answer,
+        // The connection broke while reading
+        Err(error) => {
+            // Note why
+            tracing::warn!("The Anthropic API's token count broke off: {error}");
+            // Say so
+            return error_response(StatusCode::BAD_GATEWAY, errors::MODELS_UNAVAILABLE);
+        }
+    };
+    // Pass the answer on unchanged
+    passed_on_response(status, Body::from(answer), content_type, request_id)
 }
 
 // The answer for a limit that stops a request

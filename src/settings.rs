@@ -22,7 +22,7 @@ pub struct Settings {
     pub anthropic_version: String,
     // Where Redis is, for the counters
     pub redis_url: String,
-    // The loopback address the monitoring endpoints listen on, such as 127.0.0.1:8096, or None for no monitoring endpoints
+    // The loopback address the monitoring endpoints listen on, such as 127.0.0.1:8098, or None for no monitoring endpoints
     pub monitoring_bind: Option<String>,
 }
 

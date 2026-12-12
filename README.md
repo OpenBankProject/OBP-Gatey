@@ -19,6 +19,7 @@ Gatey, the OBP AI Gateway, sits between apps or agents and AI models. OBP-API de
 | `GET /gatey/v1/banks/BANK_ID/caller` | The same, for requests about one bank |
 | `POST /gatey/v1/messages` | Calls an Anthropic model, for a request that names no bank (needs CanUseGatey at `SYS`). The body and the answer are Anthropic's Messages API, streamed or whole, passed on unchanged. |
 | `POST /gatey/v1/banks/BANK_ID/messages` | The same, for a request about one bank (needs CanUseGatey at BANK_ID) |
+| `POST /gatey/v1/messages/count_tokens`, `POST /gatey/v1/banks/BANK_ID/messages/count_tokens` | Counts a request's input tokens, as Anthropic's count_tokens does. It needs CanUseGatey like a model call, but calls no model, costs nothing, and checks and counts no limit. |
 | `GET /gatey/v1/resource-docs` | Gatey's Resource Docs, with `served_at` |
 | `GET /gatey/v1/glossary` | Gatey's Glossary items |
 | `GET /status` | Readiness, in the same format as OBP-API's: version, git commit, uptime, and checks of OBP-API, Redis and the model provider. HTML in a browser, JSON with `Accept: application/json`. It answers 503 when OBP-API or Redis cannot be reached. |
@@ -69,7 +70,7 @@ curl -H "Authorization: Bearer $OBP_ACCESS_TOKEN" http://localhost:8095/gatey/v1
 | `GATEY_ANTHROPIC_URL` | No (`https://api.anthropic.com`) | Where the Anthropic API is |
 | `GATEY_ANTHROPIC_VERSION` | No (`2026-10-21`) | The `anthropic-version` sent when the caller sends none |
 | `GATEY_REDIS_URL` | No (`redis://127.0.0.1:6379`) | Where Redis is, for the counters |
-| `GATEY_MONITORING_BIND` | No (off) | The loopback address of the monitoring endpoints, such as `127.0.0.1:8096`. Gatey refuses to start if it is not a loopback address. |
+| `GATEY_MONITORING_BIND` | No (off) | The loopback address of the monitoring endpoints, such as `127.0.0.1:8098`. Gatey refuses to start if it is not a loopback address. |
 | `RUST_LOG` | No (`info`) | How much Gatey logs, for example `debug` |
 
 Gatey logs one JSON line per event to standard output, and keeps the recent lines for the monitoring log cache. It never logs access tokens, API keys or client ids. It refers to apps by `consumer_id`.
