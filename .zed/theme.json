@@ -1,0 +1,28 @@
+{
+  "name": "OBP-Gatey-Violet",
+  "author": "Portal/Opey Development Setup",
+  "themes": [
+    {
+      "name": "OBP-Gatey-Violet",
+      "appearance": "dark",
+      "style": {
+        "background": "#1e1e1e",
+        "foreground": "#d4d4d4",
+        "cursor": "#7C3AED",
+        "selection": "#7C3AED33",
+        "selected_line_background": "#7C3AED11",
+        "line_number": "#858585",
+        "active_line_number": "#7C3AED",
+        "find_highlight": "#7C3AED",
+        "border": "#7C3AED66",
+        "panel_background": "#252526",
+        "panel_focused_border": "#7C3AED",
+        "tab_bar_background": "#2d2d30",
+        "tab_active_background": "#7C3AED88",
+        "status_bar_background": "#7C3AED66",
+        "title_bar_background": "#7C3AED44",
+        "toolbar_background": "#37373d"
+      }
+    }
+  ]
+}

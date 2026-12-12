@@ -1,0 +1,45 @@
+[package]
+name = "obp-gatey"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+authors = ["TESOBE GmbH"]
+repository = "https://github.com/OpenBankProject/OBP-Gatey"
+description = "Gatey, the OBP AI Gateway: model and agent traffic governed by OBP-API"
+
+# The program is called gatey, whatever the package is called
+[[bin]]
+name = "gatey"
+path = "src/main.rs"
+
+[dependencies]
+# Async runtime: runs many requests at once on a few threads
+tokio = { version = "1", features = ["full"] }
+# Web server and routing
+axum = "0.7"
+# Turning Rust structs into JSON and back
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# HTTP client for calling OBP-API, with rustls instead of OpenSSL
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# Simple error handling at start-up
+anyhow = "1"
+# A fresh id for each run, shown on /status
+uuid = { version = "1", features = ["v4"] }
+# Redis: the counters for token limits and streams, shared by every copy of Gatey
+redis = { version = "0.27", features = ["tokio-comp", "aio"] }
+# Dates: the calendar month a monthly limit counts in
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+# Working with streams of bytes, for passing answers on as they arrive
+futures-util = "0.3"
+# The byte buffers those streams carry
+bytes = "1"
+
+[dev-dependencies]
+# Reading a response body in the monitoring tests
+http-body-util = "0.1"
+# Sending one request to a router in the monitoring tests
+tower = { version = "0.4", features = ["util"] }

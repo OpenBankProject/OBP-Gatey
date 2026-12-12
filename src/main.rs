@@ -1,0 +1,235 @@
+// Gatey, the OBP AI Gateway.
+// This first version answers who is calling and what they may do (from the caller's OBP token, via OBP-API), and serves Gatey's own Resource Docs and Glossary.
+// Model calls go to the Anthropic API with Gatey's own key, after the same check, and their tokens are counted against the caller's limits.
+
+// Who is calling, from their OBP token
+mod caller;
+// Gatey's Resource Docs and Glossary
+mod docs;
+// Gatey's error messages
+mod errors;
+// The counters behind Gatey's limits
+mod limits;
+// Model calls
+mod messages;
+// Gatey's log cache and Telemetry, for Senti
+mod monitoring;
+// Gatey's settings
+mod settings;
+// Gatey's /alive, /health and /status
+mod status;
+
+// Shared state is passed to every handler in an Arc (a pointer many threads can hold at once)
+use std::sync::Arc;
+
+// axum: the web server, its routing and the pieces handlers use
+use axum::{
+    // Read a value from the path, and the shared state, into a handler
+    extract::{Path, State},
+    // Lets a handler read request headers
+    http::{HeaderMap, StatusCode},
+    // Turns values into HTTP responses
+    response::{IntoResponse, Response},
+    // Allows larger request bodies on the model routes
+    extract::DefaultBodyLimit,
+    // Defines routes
+    routing::{get, post},
+    // Turns a value into a JSON response
+    Json, Router,
+};
+// json! builds JSON values in place
+use serde_json::json;
+
+// The largest request body a model call may have, as Anthropic's Messages API allows (images and PDFs included)
+const MAX_MODEL_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+
+// What every handler can use
+pub(crate) struct AppState {
+    // The settings read at start-up
+    pub(crate) settings: settings::Settings,
+    // One HTTP client, reused for every call to OBP-API
+    pub(crate) http_client: reqwest::Client,
+    // One HTTP client for model calls, with no overall time limit: a long answer can take many minutes
+    pub(crate) model_client: reqwest::Client,
+    // Redis, for the counters; connections are made when needed
+    pub(crate) redis_client: redis::Client,
+}
+
+// The program starts here; tokio::main runs it on the async runtime
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Start the uptime clock for the Telemetry
+    monitoring::start();
+    // Log one JSON line per event, as the tracing kind of service does; RUST_LOG=debug shows more, the default is info
+    tracing_subscriber::fmt()
+        // JSON lines, which Senti reads
+        .json()
+        // The level from RUST_LOG, or info
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        // Each line to standard output, and kept for the monitoring log cache
+        .with_writer(monitoring::StdoutAndCache)
+        // Use it for the whole program
+        .init();
+    // Read the settings, stopping with a clear message if one is missing
+    let settings = settings::Settings::from_environment()?;
+    // The monitoring endpoints first, on their own loopback listener, so a wrong address stops Gatey before it starts
+    if let Some(monitoring_bind) = settings.monitoring_bind.as_deref() {
+        // Refused unless it is a loopback address
+        let monitoring_listener = monitoring::bind(monitoring_bind).await?;
+        // Where they are, for the log
+        let monitoring_address = monitoring_listener.local_addr()?;
+        // Said once at start-up
+        tracing::info!(%monitoring_address, "monitoring endpoints listening (this machine only)");
+        // Served alongside Gatey
+        tokio::spawn(async move {
+            // Served until Gatey stops; a failure is logged, and Gatey carries on without them
+            if let Err(error) = axum::serve(monitoring_listener, monitoring::router()).await {
+                // Said as an error, so it is seen
+                tracing::error!(%error, "monitoring endpoints stopped");
+            }
+        });
+    }
+    // The address to listen on: every interface, on the configured port
+    let listen_address = format!("0.0.0.0:{}", settings.port);
+    // Say where Gatey listens and which OBP-API it uses
+    tracing::info!("Gatey listening on {listen_address}, using OBP-API at {}", settings.obp_api_host);
+    // The state the status page needs, built before the settings move into the shared state
+    let status_state = status::StatusState::new(&settings);
+    // Redis's address, checked now so a mistake stops Gatey at once (no connection is made yet)
+    let redis_client = redis::Client::open(settings.redis_url.as_str())?;
+    // Say whether model calls are possible
+    tracing::info!("Model calls are {}", if settings.anthropic_api_key.is_some() { "on, through the Anthropic API" } else { "off: GATEY_ANTHROPIC_API_KEY is not set" });
+    // Build the shared state
+    let state = Arc::new(AppState {
+        // The settings
+        settings,
+        // An HTTP client that gives up on OBP-API after 10 seconds
+        http_client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?,
+        // A client that gives up only if the model provider cannot be reached within 10 seconds
+        model_client: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?,
+        // Redis
+        redis_client,
+    });
+    // The routes, all under Gatey's own path prefix
+    let router = Router::new()
+        // Version and OBP-API host
+        .route("/gatey/v1/root", get(get_root))
+        // Who is calling
+        .route("/gatey/v1/caller", get(get_caller))
+        // Who is calling, and what they may do at one bank
+        .route("/gatey/v1/banks/:bank_id/caller", get(get_caller_at_bank))
+        // A model call that names no bank
+        .route("/gatey/v1/messages", post(messages::post_messages).layer(DefaultBodyLimit::max(MAX_MODEL_REQUEST_BYTES)))
+        // A model call about one bank
+        .route("/gatey/v1/banks/:bank_id/messages", post(messages::post_messages_at_bank).layer(DefaultBodyLimit::max(MAX_MODEL_REQUEST_BYTES)))
+        // Gatey's Resource Docs
+        .route("/gatey/v1/resource-docs", get(get_resource_docs))
+        // Gatey's Glossary
+        .route("/gatey/v1/glossary", get(get_glossary))
+        // Give every handler the shared state
+        .with_state(state)
+        // Add /alive, /health and /status at the root, where monitoring looks for them
+        .merge(status::router(status_state))
+        // Time every request by method, route and status, for the Telemetry
+        .layer(axum::middleware::from_fn(monitoring::time_request));
+    // Open the port
+    let listener = tokio::net::TcpListener::bind(&listen_address).await?;
+    // Serve requests until the program is stopped
+    axum::serve(listener, router).await?;
+    // Stopped normally
+    Ok(())
+}
+
+// GET /gatey/v1/root: Gatey's name, version and the OBP-API it uses
+async fn get_root(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    // Answer with fixed facts and the configured OBP-API
+    Json(json!({
+        // The short name
+        "name": "Gatey",
+        // What it is
+        "description": "Gatey, the OBP AI Gateway",
+        // The version from Cargo.toml
+        "version": env!("CARGO_PKG_VERSION"),
+        // The OBP-API Gatey asks about callers, permissions and limits
+        "obp_api_host": state.settings.obp_api_host,
+    }))
+}
+
+// GET /gatey/v1/caller: who Gatey sees calling, and what they may do in requests that name no bank
+async fn get_caller(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    // Answer for SYS, the bank id OBP uses for requests that name no bank
+    caller_at_bank(&state, &headers, caller::SYSTEM_BANK_ID).await
+}
+
+// GET /gatey/v1/banks/{bank_id}/caller: who Gatey sees calling, and what they may do at this bank
+async fn get_caller_at_bank(State(state): State<Arc<AppState>>, Path(bank_id): Path<String>, headers: HeaderMap) -> Response {
+    // Answer for the bank in the path
+    caller_at_bank(&state, &headers, &bank_id).await
+}
+
+// Ask OBP-API about the caller at one bank, and turn the result into an answer
+async fn caller_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str) -> Response {
+    // Check the caller, then answer with what OBP-API said or with the error
+    match checked_access(state, headers, bank_id).await {
+        // Known: answer with the access
+        Ok(caller_access) => Json(caller_access).into_response(),
+        // Not known: the error answer
+        Err(error_answer) => error_answer,
+    }
+}
+
+// What the caller may do at one bank, from their OBP token; an Err is the answer to give back
+pub(crate) async fn checked_access(state: &AppState, headers: &HeaderMap, bank_id: &str) -> Result<caller::Access, Response> {
+    // Read the Authorization header, if there is one and it is text
+    let authorization_header = headers.get("authorization").and_then(|header_value| header_value.to_str().ok());
+    // Take the token out of it, or answer 401
+    let token = match caller::bearer_token(authorization_header) {
+        // A token was sent
+        Ok(token) => token,
+        // No usable token
+        Err(_) => return Err(error_response(StatusCode::UNAUTHORIZED, errors::NO_TOKEN)),
+    };
+    // Ask OBP-API what the token's owner may do here
+    match caller::access(&state.http_client, &state.settings.obp_api_host, &token, bank_id).await {
+        // Known
+        Ok(caller_access) => Ok(caller_access),
+        // A bank id OBP could not have
+        Err(caller::CallerError::InvalidBankId) => Err(error_response(StatusCode::BAD_REQUEST, errors::INVALID_BANK_ID)),
+        // OBP-API has no such bank
+        Err(caller::CallerError::BankNotFound) => Err(error_response(StatusCode::NOT_FOUND, errors::BANK_NOT_FOUND)),
+        // OBP-API refused the token: the caller needs a valid one
+        Err(caller::CallerError::Rejected(obp_status)) => {
+            // Note OBP-API's status for whoever runs Gatey (never the token itself)
+            tracing::info!("OBP-API rejected a token with status {obp_status}");
+            // Tell the caller
+            Err(error_response(StatusCode::UNAUTHORIZED, errors::TOKEN_REJECTED))
+        }
+        // No token (already handled above, but kept so every case is covered)
+        Err(caller::CallerError::NoToken) => Err(error_response(StatusCode::UNAUTHORIZED, errors::NO_TOKEN)),
+        // OBP-API could not be reached: not the caller's fault
+        Err(caller::CallerError::ObpApiUnavailable(reason)) => {
+            // Log why, for whoever runs Gatey
+            tracing::warn!("Could not reach OBP-API to check a caller: {reason}");
+            // Tell the caller it is a gateway problem
+            Err(error_response(StatusCode::BAD_GATEWAY, errors::OBP_API_UNAVAILABLE))
+        }
+    }
+}
+
+// GET /gatey/v1/resource-docs: Gatey's endpoints, documented in OBP-API's shape
+async fn get_resource_docs(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    // Build them with the address callers reach Gatey at
+    Json(docs::resource_docs(&state.settings.public_url))
+}
+
+// GET /gatey/v1/glossary: Gatey's Glossary items, in OBP-API's shape
+async fn get_glossary() -> Json<serde_json::Value> {
+    // Build them
+    Json(docs::glossary())
+}
+
+// An error answer in OBP-API's shape: {"code": 401, "message": "GATEY-10001: ..."}
+pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
+    // The status, and a body with the same code and the message
+    (status, Json(json!({ "code": status.as_u16(), "message": message }))).into_response()
+}

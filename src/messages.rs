@@ -1,0 +1,480 @@
+// Model calls: POST /gatey/v1/messages and POST /gatey/v1/banks/{bank_id}/messages.
+// The body is a request for Anthropic's Messages API, passed on unchanged with Gatey's own Anthropic API key. The caller's OBP token never leaves Gatey.
+// Before the call Gatey asks OBP-API whether the caller may use Gatey at that bank, and checks the limits that apply to the model asked for.
+// After the call it adds the tokens Anthropic reports to the counters. A streamed answer is passed on as it arrives, and its tokens are read from the stream.
+
+// Shared ownership of the state
+use std::sync::Arc;
+// Polling a stream by hand: pinning it in memory
+use std::pin::Pin;
+// The waker and the result of each poll
+use std::task::{Context, Poll};
+
+// axum: reading the request and building the answer
+use axum::{
+    // The answer's body, which can be a stream
+    body::Body,
+    // The bank in the path, and the shared state
+    extract::{Path, State},
+    // Headers and status codes
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    // Turning values into answers
+    response::{IntoResponse, Response},
+};
+// The request body as raw bytes
+use bytes::Bytes;
+// The time now, for the counters' periods
+use chrono::Utc;
+// Streams of bytes
+use futures_util::Stream;
+// JSON values
+use serde_json::Value;
+
+// What the caller may do, and Gatey's errors
+use crate::{caller, errors, limits};
+// The shared state and the access check
+use crate::{checked_access, error_response, AppState};
+
+// The tokens of one answer, as Anthropic reports them; all of them count towards a token limit
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage {
+    // Tokens read from the request that were not cached
+    input_tokens: i64,
+    // Tokens written to the prompt cache
+    cache_creation_input_tokens: i64,
+    // Tokens read from the prompt cache
+    cache_read_input_tokens: i64,
+    // Tokens written in the answer
+    output_tokens: i64,
+}
+
+// Ways to read and total the tokens
+impl Usage {
+    // Take the fields present in an Anthropic usage object, leaving the others as they were (a stream reports them in several events)
+    fn update_from(&mut self, usage: &Value) {
+        // Each field, if present
+        if let Some(tokens) = usage.get("input_tokens").and_then(Value::as_i64) {
+            // Take it
+            self.input_tokens = tokens;
+        }
+        // Tokens written to the cache, if present
+        if let Some(tokens) = usage.get("cache_creation_input_tokens").and_then(Value::as_i64) {
+            // Take it
+            self.cache_creation_input_tokens = tokens;
+        }
+        // Tokens read from the cache, if present
+        if let Some(tokens) = usage.get("cache_read_input_tokens").and_then(Value::as_i64) {
+            // Take it
+            self.cache_read_input_tokens = tokens;
+        }
+        // Output tokens, if present; in a stream each report is the total so far
+        if let Some(tokens) = usage.get("output_tokens").and_then(Value::as_i64) {
+            // Take it
+            self.output_tokens = tokens;
+        }
+    }
+
+    // All the tokens together
+    pub fn total(&self) -> i64 {
+        // Input, cache and output
+        self.input_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens + self.output_tokens
+    }
+}
+
+// Reads the tokens out of a streamed answer (Server-Sent Events) as its bytes go past, without changing them
+#[derive(Default)]
+pub struct StreamUsageReader {
+    // Bytes of a line that has not ended yet
+    partial_line: Vec<u8>,
+    // The tokens seen so far
+    usage: Usage,
+}
+
+// Feeding bytes to the reader
+impl StreamUsageReader {
+    // Read every complete line in these bytes, and keep the rest for next time
+    pub fn feed(&mut self, chunk: &[u8]) {
+        // Add the new bytes to what was left over
+        self.partial_line.extend_from_slice(chunk);
+        // Take out each complete line
+        while let Some(newline_at) = self.partial_line.iter().position(|byte| *byte == b'\n') {
+            // The line, with its newline
+            let line: Vec<u8> = self.partial_line.drain(..=newline_at).collect();
+            // Read it
+            self.read_line(&line);
+        }
+    }
+
+    // Read one line: only "data:" lines of message_start and message_delta events carry usage
+    fn read_line(&mut self, line: &[u8]) {
+        // The line as text; a line that is not text carries nothing Gatey needs
+        let Ok(text) = std::str::from_utf8(line) else { return };
+        // Only data lines carry JSON
+        let Some(data) = text.trim_end().strip_prefix("data:") else { return };
+        // Parse the JSON; anything else is ignored
+        let Ok(event) = serde_json::from_str::<Value>(data.trim()) else { return };
+        // The event's type
+        match event.get("type").and_then(Value::as_str) {
+            // The first event: the usage is inside the message
+            Some("message_start") => {
+                // Take the message's usage, if any
+                if let Some(usage) = event.get("message").and_then(|message| message.get("usage")) {
+                    // Note it
+                    self.usage.update_from(usage);
+                }
+            }
+            // Later events: the usage is at the top
+            Some("message_delta") => {
+                // Take the usage, if any
+                if let Some(usage) = event.get("usage") {
+                    // Note it
+                    self.usage.update_from(usage);
+                }
+            }
+            // Other events carry no usage
+            _ => {}
+        }
+    }
+
+    // The tokens seen so far
+    pub fn usage(&self) -> Usage {
+        // A copy
+        self.usage
+    }
+}
+
+// What must happen when a request's answer is over: add its tokens, and give back the stream places it took
+struct Settlement {
+    // Gatey's Redis
+    redis_client: redis::Client,
+    // The limits that applied to the request
+    limits: Vec<caller::Limit>,
+    // The stream places taken, if the answer was streamed
+    stream_keys: Vec<String>,
+    // Who called, for the log
+    consumer_id: String,
+    // Which bank, for the log
+    bank_id: String,
+    // Which model, for the log
+    model: String,
+}
+
+// Settling up
+impl Settlement {
+    // Add the tokens and give back the stream places
+    async fn settle(self, usage: Usage) {
+        // Note the call for whoever runs Gatey: who, where, which model and how many tokens (never a token or key)
+        tracing::info!(consumer_id = %self.consumer_id, bank_id = %self.bank_id, model = %self.model, tokens = usage.total(), "model call finished");
+        // Reach Redis
+        match self.redis_client.get_multiplexed_tokio_connection().await {
+            // Reached
+            Ok(mut connection) => {
+                // Add the tokens
+                if let Err(error) = limits::record(&mut connection, &self.limits, usage.total(), Utc::now()).await {
+                    // The tokens could not be counted; note it
+                    tracing::warn!("Could not add a model call's tokens to the counters: {error:?}");
+                }
+                // Give back the stream places
+                limits::end_stream(&mut connection, &self.stream_keys).await;
+            }
+            // Not reached: the counters miss this call, which is noted
+            Err(error) => tracing::warn!("Could not reach Redis to count a model call: {error}"),
+        }
+    }
+}
+
+// A streamed answer, passed on unchanged, whose tokens are counted when it ends or when the caller goes away
+struct CountedStream {
+    // Anthropic's answer, as it arrives
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    // Reads the tokens as the bytes pass
+    reader: StreamUsageReader,
+    // What to do at the end; taken when it is done
+    settlement: Option<Settlement>,
+}
+
+// Passing the bytes on
+impl Stream for CountedStream {
+    // The same items as Anthropic's stream
+    type Item = Result<Bytes, reqwest::Error>;
+
+    // Take the next piece from Anthropic, read it, and pass it on
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Ask Anthropic's stream for the next piece
+        let next = self.inner.as_mut().poll_next(context);
+        // A piece of the answer
+        if let Poll::Ready(Some(Ok(chunk))) = &next {
+            // Read its tokens
+            self.reader.feed(chunk);
+        }
+        // Pass on whatever came
+        next
+    }
+}
+
+// The end of a stream, however it ends
+impl Drop for CountedStream {
+    // Settle up once
+    fn drop(&mut self) {
+        // Only if not settled yet
+        if let Some(settlement) = self.settlement.take() {
+            // The tokens seen
+            let usage = self.reader.usage();
+            // Settle in the background: drop cannot wait
+            tokio::spawn(settlement.settle(usage));
+        }
+    }
+}
+
+// POST /gatey/v1/messages: a model call that names no bank, checked at SYS
+pub async fn post_messages(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    // The same as at a bank, for SYS
+    messages_at_bank(&state, &headers, caller::SYSTEM_BANK_ID, body).await
+}
+
+// POST /gatey/v1/banks/{bank_id}/messages: a model call about one bank
+pub async fn post_messages_at_bank(State(state): State<Arc<AppState>>, Path(bank_id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    // Check and make the call for this bank
+    messages_at_bank(&state, &headers, &bank_id, body).await
+}
+
+// Check the caller and the limits, make the call, and count its tokens
+async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, body: Bytes) -> Response {
+    // Who is calling and what they may do here; an answer is an error to give back as it is
+    let access = match checked_access(state, headers, bank_id).await {
+        // Known
+        Ok(access) => access,
+        // Not known: give back the error
+        Err(error_answer) => return error_answer,
+    };
+    // The Role CanUseGatey is needed here
+    if !access.can_use_gatey {
+        // Refuse
+        return error_response(StatusCode::FORBIDDEN, errors::CANNOT_USE_GATEY);
+    }
+    // Gatey's Anthropic key, or no model calls at all
+    let Some(anthropic_api_key) = state.settings.anthropic_api_key.as_deref() else {
+        // Say the operator has not set it up
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, errors::MODELS_NOT_SET_UP);
+    };
+    // The request as JSON, to read its model and whether it streams
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        // Not JSON
+        return error_response(StatusCode::BAD_REQUEST, errors::INVALID_REQUEST_BODY);
+    };
+    // The model asked for
+    let Some(model) = request.get("model").and_then(Value::as_str).map(str::to_string) else {
+        // No model
+        return error_response(StatusCode::BAD_REQUEST, errors::INVALID_REQUEST_BODY);
+    };
+    // Whether the answer is to be streamed
+    let streamed = request.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    // The limits that apply to this model
+    let applying: Vec<caller::Limit> = access.limits.iter().filter(|limit| limits::applies_to_model(limit, &model)).cloned().collect();
+
+    // Reach Redis; without it no limit can be checked, so the call is refused
+    let mut connection = match state.redis_client.get_multiplexed_tokio_connection().await {
+        // Reached
+        Ok(connection) => connection,
+        // Not reached
+        Err(error) => {
+            // Note why
+            tracing::warn!("Could not reach Redis: {error}");
+            // Refuse
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, errors::COUNTERS_UNAVAILABLE);
+        }
+    };
+    // Check the token and cost limits
+    if let Err(limit_error) = limits::check(&mut connection, &applying, Utc::now()).await {
+        // Refuse, saying why
+        return limit_error_response(limit_error);
+    }
+    // Take stream places, if the answer is streamed
+    let stream_keys = if streamed {
+        // Take a place under each limit on streams
+        match limits::start_stream(&mut connection, &applying).await {
+            // Taken
+            Ok(stream_keys) => stream_keys,
+            // Too many streams, or Redis failed
+            Err(limit_error) => return limit_error_response(limit_error),
+        }
+    } else {
+        // A whole answer takes no stream place
+        Vec::new()
+    };
+    // What to do when the answer is over
+    let settlement = Settlement {
+        // Gatey's Redis
+        redis_client: state.redis_client.clone(),
+        // The limits that applied
+        limits: applying,
+        // The places taken
+        stream_keys,
+        // Who called
+        consumer_id: access.consumer_id.clone(),
+        // Which bank
+        bank_id: access.bank_id.clone(),
+        // Which model
+        model,
+    };
+
+    // The caller's API version, if sent; otherwise Gatey's
+    let anthropic_version = headers.get("anthropic-version").and_then(|value| value.to_str().ok()).unwrap_or(&state.settings.anthropic_version).to_string();
+    // Build the call to Anthropic with Gatey's key; the caller's Authorization header is not passed on
+    let mut anthropic_request = state.model_client.post(format!("{}/v1/messages", state.settings.anthropic_url))
+        // Gatey's key
+        .header("x-api-key", anthropic_api_key)
+        // The API version
+        .header("anthropic-version", anthropic_version)
+        // The body is JSON
+        .header(header::CONTENT_TYPE, "application/json")
+        // The body exactly as the caller sent it
+        .body(body);
+    // Pass on the caller's beta features, if any
+    if let Some(betas) = headers.get("anthropic-beta") {
+        // As sent
+        anthropic_request = anthropic_request.header("anthropic-beta", betas.clone());
+    }
+    // Make the call
+    let anthropic_response = match anthropic_request.send().await {
+        // Anthropic answered (perhaps with an error, which is passed on)
+        Ok(anthropic_response) => anthropic_response,
+        // Anthropic could not be reached
+        Err(error) => {
+            // Note why
+            tracing::warn!("Could not reach the Anthropic API: {error}");
+            // Give back the stream places; no tokens were used
+            settlement.settle(Usage::default()).await;
+            // Say so
+            return error_response(StatusCode::BAD_GATEWAY, errors::MODELS_UNAVAILABLE);
+        }
+    };
+    // Anthropic's status, as an axum status
+    let status = StatusCode::from_u16(anthropic_response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Anthropic's content type, to pass on
+    let content_type = anthropic_response.headers().get(header::CONTENT_TYPE).cloned();
+    // Anthropic's request id, which helps when asking Anthropic about a call
+    let request_id = anthropic_response.headers().get("request-id").cloned();
+
+    // A streamed answer that started well: pass it on as it arrives, counting its tokens on the way
+    let body = if streamed && status.is_success() {
+        // Wrap Anthropic's stream
+        Body::from_stream(CountedStream { inner: Box::pin(anthropic_response.bytes_stream()), reader: StreamUsageReader::default(), settlement: Some(settlement) })
+    } else {
+        // A whole answer: read it all
+        let answer = match anthropic_response.bytes().await {
+            // Read
+            Ok(answer) => answer,
+            // The connection broke while reading
+            Err(error) => {
+                // Note why
+                tracing::warn!("The Anthropic API's answer broke off: {error}");
+                // Nothing usable was delivered; give back the stream places
+                settlement.settle(Usage::default()).await;
+                // Say so
+                return error_response(StatusCode::BAD_GATEWAY, errors::MODELS_UNAVAILABLE);
+            }
+        };
+        // The tokens it reports; an error answer reports none
+        let mut usage = Usage::default();
+        // Read the usage, if the answer has one
+        if let Some(reported) = serde_json::from_slice::<Value>(&answer).ok().as_ref().and_then(|answer_json| answer_json.get("usage")) {
+            // Note it
+            usage.update_from(reported);
+        }
+        // Count the tokens and give back any stream places
+        settlement.settle(usage).await;
+        // Pass the answer on unchanged
+        Body::from(answer)
+    };
+    // Build the answer with Anthropic's status
+    let mut response = (status, body).into_response();
+    // With Anthropic's content type
+    if let Some(content_type) = content_type {
+        // As Anthropic sent it
+        response.headers_mut().insert(header::CONTENT_TYPE, content_type);
+    }
+    // With Anthropic's request id
+    if let Some(request_id) = request_id {
+        // As Anthropic sent it
+        response.headers_mut().insert("request-id", request_id);
+    }
+    // Tell proxies not to hold back a stream
+    response.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
+    // Done
+    response
+}
+
+// The answer for a limit that stops a request
+fn limit_error_response(limit_error: limits::LimitError) -> Response {
+    // Each kind of reason
+    match limit_error {
+        // A token limit is reached in a period
+        limits::LimitError::Reached { gatey_limit_id, period } => {
+            // 429, naming the limit and the period
+            error_response(StatusCode::TOO_MANY_REQUESTS, &format!("{} Limit {gatey_limit_id}, per {period}.", errors::LIMIT_REACHED))
+        }
+        // Too many streams at once
+        limits::LimitError::TooManyStreams { gatey_limit_id } => {
+            // 429, naming the limit
+            error_response(StatusCode::TOO_MANY_REQUESTS, &format!("{} Limit {gatey_limit_id}, streams at the same time.", errors::LIMIT_REACHED))
+        }
+        // A cost limit, which Gatey cannot keep yet
+        limits::LimitError::CostNotCounted { gatey_limit_id } => {
+            // 403, naming the limit
+            error_response(StatusCode::FORBIDDEN, &format!("{} Limit {gatey_limit_id}.", errors::COST_NOT_COUNTED))
+        }
+        // Redis failed
+        limits::LimitError::CountersUnavailable(reason) => {
+            // Note why
+            tracing::warn!("Redis failed while checking limits: {reason}");
+            // 503
+            error_response(StatusCode::SERVICE_UNAVAILABLE, errors::COUNTERS_UNAVAILABLE)
+        }
+    }
+}
+
+// Tests for reading tokens
+#[cfg(test)]
+mod tests {
+    // Use the code above
+    use super::*;
+
+    // Tokens are read from a stream even when its events are split across pieces
+    #[test]
+    fn tokens_are_read_from_a_stream_split_anywhere() {
+        // A short streamed answer, as Anthropic sends it
+        let stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":25,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        // Feed it in pieces of 7 bytes, so events are split in the middle
+        let mut reader = StreamUsageReader::default();
+        // Each piece
+        for piece in stream.as_bytes().chunks(7) {
+            // Feed it
+            reader.feed(piece);
+        }
+        // 25 input, 100 from the cache and 12 output (the last total, not added to the first)
+        assert_eq!(reader.usage().total(), 137);
+    }
+
+    // A whole answer's usage is read in the same way
+    #[test]
+    fn a_whole_answers_usage_is_read() {
+        // The usage of a whole answer
+        let usage_json: Value = serde_json::json!({ "input_tokens": 10, "cache_creation_input_tokens": 5, "output_tokens": 20 });
+        // Read it
+        let mut usage = Usage::default();
+        // Take the fields
+        usage.update_from(&usage_json);
+        // 10 + 5 + 20
+        assert_eq!(usage.total(), 35);
+    }
+}
