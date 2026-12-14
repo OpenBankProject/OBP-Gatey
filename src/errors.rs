@@ -31,3 +31,11 @@ pub const MODEL_ACCOUNT_REFUSED: &str = "GATEY-10013: The model provider refused
 pub const MODEL_PROVIDER_BUSY: &str = "GATEY-10014: Gatey has reached the model provider's rate limits for its own account. This is not one of your Gatey limits. Try again in a minute.";
 // The model provider failed or is overloaded
 pub const MODEL_PROVIDER_FAILED: &str = "GATEY-10015: The model provider failed to answer, or is overloaded. Try again later.";
+// The request body is larger than Gatey accepts
+pub const REQUEST_TOO_LARGE: &str = "GATEY-10016: The request body is too large. Gatey accepts at most 32 MB, as Anthropic's Messages API does.";
+// The request body did not arrive in time
+pub const REQUEST_TOO_SLOW: &str = "GATEY-10017: The request body did not arrive in time, so Gatey stopped waiting for it. Send the whole body at once.";
+// Gatey is answering as many requests as it can
+pub const GATEY_BUSY: &str = "GATEY-10018: Gatey is answering as many requests as it can at the moment. Try again in a few seconds.";
+// The request took longer than Gatey allows
+pub const TOOK_TOO_LONG: &str = "GATEY-10019: Gatey could not answer this request in the time it allows. Try again later.";

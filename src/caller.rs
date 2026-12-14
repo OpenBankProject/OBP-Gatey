@@ -3,13 +3,26 @@
 // One call answers everything: the Consumer, the User (if a person is behind the call), whether CanUseGatey is held, and the limits.
 // The client id is never read, kept or logged here: only consumer_id and user_id.
 
+// The answers kept, by key
+use std::collections::HashMap;
+// One request at a time changes the kept answers
+use std::sync::Mutex;
+// How long an answer is kept
+use std::time::{Duration, Instant};
+
 // Serialize lets us send the access back as JSON; Deserialize lets us read OBP-API's answer
 use serde::{Deserialize, Serialize};
+// SHA-256, so a kept answer is found by a hash of the token, never the token
+use sha2::{Digest, Sha256};
 
 // The bank id OBP uses for requests that name no bank (Roles held there cover only such requests)
 pub const SYSTEM_BANK_ID: &str = "SYS";
 // The code OBP-API's "Bank not found" error starts with
 const BANK_NOT_FOUND_CODE: &str = "OBP-30001";
+// How long OBP-API's answer about a caller is kept, so a token does not reach OBP-API on every request
+const ACCESS_KEPT_FOR: Duration = Duration::from_secs(15);
+// The most answers kept at once
+const MAX_ACCESS_KEPT: usize = 10_000;
 
 // What OBP-API says about the caller at one bank (or at SYS)
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -54,7 +67,7 @@ pub struct Limit {
 }
 
 // Why the access could not be worked out
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum CallerError {
     // The request had no "Authorization: Bearer ..." header
     NoToken,
@@ -131,6 +144,76 @@ pub async fn access(http_client: &reqwest::Client, obp_api_host: &str, token: &s
         // Anything else is OBP-API failing
         status => Err(CallerError::ObpApiUnavailable(format!("OBP-API answered HTTP {status}"))),
     }
+}
+
+// OBP-API's recent answers about callers, refusals included, each kept for a short time
+#[derive(Default)]
+pub struct AccessCache {
+    // When each answer came, and the answer, by a hash of the token and bank id
+    answers: Mutex<HashMap<String, (Instant, Result<Access, CallerError>)>>,
+}
+
+// Finding and keeping answers
+impl AccessCache {
+    // The answer kept for this key, if it is recent enough
+    fn recent(&self, key: &str) -> Option<Result<Access, CallerError>> {
+        // A lock poisoned by a panic still holds good answers
+        let answers = self.answers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Only an answer younger than the time it is kept for
+        answers.get(key).filter(|(answered_at, _)| answered_at.elapsed() < ACCESS_KEPT_FOR).map(|(_, answer)| answer.clone())
+    }
+
+    // Keep an answer, making room first when the cache is full
+    fn keep(&self, key: String, answer: Result<Access, CallerError>) {
+        // A lock poisoned by a panic still holds good answers
+        let mut answers = self.answers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Full: drop the old answers, and every answer if that is not enough
+        if answers.len() >= MAX_ACCESS_KEPT {
+            // Old answers first
+            answers.retain(|_, (answered_at, _)| answered_at.elapsed() < ACCESS_KEPT_FOR);
+            // Still full: start again, which only costs OBP-API calls
+            if answers.len() >= MAX_ACCESS_KEPT {
+                // Empty it
+                answers.clear();
+            }
+        }
+        // Keep it, with the time now
+        answers.insert(key, (Instant::now(), answer));
+    }
+}
+
+// The key for a token at a bank: a SHA-256 hash, so the token itself is never kept
+fn cache_key(token: &str, bank_id: &str) -> String {
+    // Hash the token, a separator no token or bank id has, and the bank id
+    let mut hasher = Sha256::new();
+    // The token
+    hasher.update(token.as_bytes());
+    // The separator
+    hasher.update([0u8]);
+    // The bank id
+    hasher.update(bank_id.as_bytes());
+    // As hex
+    hex::encode(hasher.finalize())
+}
+
+// As access(), but a recent answer for the same token and bank is used instead of asking OBP-API again
+pub async fn cached_access(cache: &AccessCache, http_client: &reqwest::Client, obp_api_host: &str, token: &str, bank_id: &str) -> Result<Access, CallerError> {
+    // Where the answer is kept
+    let key = cache_key(token, bank_id);
+    // A recent answer, refusals included
+    if let Some(answer) = cache.recent(&key) {
+        // Used as it is
+        return answer;
+    }
+    // Ask OBP-API
+    let answer = access(http_client, obp_api_host, token, bank_id).await;
+    // OBP-API failing says nothing about the caller, so it is not kept
+    if !matches!(answer, Err(CallerError::ObpApiUnavailable(_))) {
+        // Keep the rest
+        cache.keep(key, answer.clone());
+    }
+    // The answer
+    answer
 }
 
 // Tests for the parts that do not need OBP-API running
@@ -250,5 +333,70 @@ mod tests {
         assert!(matches!(access(&http_client, &format!("{fake_host}/older"), "good", "gh.29.uk").await, Err(CallerError::ObpApiUnavailable(_))));
         // Nothing listening is ObpApiUnavailable
         assert!(matches!(access(&http_client, "http://127.0.0.1:1", "good", SYSTEM_BANK_ID).await, Err(CallerError::ObpApiUnavailable(_))));
+    }
+
+    // The same token twice within the time an answer is kept calls OBP-API once, for a good token and a refused one
+    #[tokio::test]
+    async fn the_same_token_twice_calls_obp_api_once() {
+        // Counting the calls the fake is sent
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // The count, shared with the fake
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        // The fake's copy
+        let counted = calls.clone();
+        // A fake OBP-API that accepts only "good" and counts every call
+        let fake_obp_api = axum::Router::new().route(
+            // The same path as Get My Gatey Access
+            "/obp/v7.0.0/banks/:bank_id/my/gatey-access",
+            // One handler for every bank
+            axum::routing::get(move |headers: axum::http::HeaderMap| async move {
+                // One more call
+                counted.fetch_add(1, Ordering::SeqCst);
+                // Any token but "good" is refused
+                if headers.get("authorization").and_then(|value| value.to_str().ok()) != Some("Bearer good") {
+                    // As OBP-API refuses
+                    return (axum::http::StatusCode::UNAUTHORIZED, "{}".to_string());
+                }
+                // A good answer
+                (axum::http::StatusCode::OK, r#"{"consumer_id":"c1","consumer_name":"Opey","user_id":"u1","application_only":false,"bank_id":"SYS","can_use_gatey":true,"cost_currency":"EUR","limits":[]}"#.to_string())
+            }),
+        );
+        // Listen on any free port
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        // The fake's address
+        let fake_host = format!("http://{}", listener.local_addr().expect("an address"));
+        // Serve the fake in the background
+        tokio::spawn(async move { axum::serve(listener, fake_obp_api).await.expect("the fake serves") });
+        // One client and one cache
+        let (http_client, cache) = (reqwest::Client::new(), AccessCache::default());
+        // A good token twice
+        for _ in 0..2 {
+            // Known both times
+            assert!(cached_access(&cache, &http_client, &fake_host, "good", SYSTEM_BANK_ID).await.is_ok());
+        }
+        // OBP-API was asked once
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // A refused token twice
+        for _ in 0..2 {
+            // Refused both times
+            assert!(matches!(cached_access(&cache, &http_client, &fake_host, "bad", SYSTEM_BANK_ID).await, Err(CallerError::Rejected(401))));
+        }
+        // OBP-API was asked once more
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The same token at another bank is another question
+        assert!(cached_access(&cache, &http_client, &fake_host, "good", "gh.29.uk").await.is_ok());
+        // Asked again
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    // The cache's key is a hash that does not contain the token
+    #[test]
+    fn the_cache_key_does_not_contain_the_token() {
+        // The key for a token
+        let key = cache_key("secret-token", SYSTEM_BANK_ID);
+        // Not the token
+        assert!(!key.contains("secret-token"));
+        // A SHA-256 hash in hex, and another bank gives another key
+        assert!(key.len() == 64 && key != cache_key("secret-token", "gh.29.uk"));
     }
 }

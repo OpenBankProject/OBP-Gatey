@@ -32,8 +32,8 @@ use futures_util::Stream;
 // JSON values
 use serde_json::Value;
 
-// What the caller may do, and Gatey's errors
-use crate::{caller, errors, limits};
+// What the caller may do, Gatey's errors, and reading a body within limits
+use crate::{caller, errors, guard, limits};
 // The shared state and the access check
 use crate::{checked_access, error_response, AppState};
 
@@ -229,19 +229,19 @@ impl Drop for CountedStream {
 }
 
 // POST /gatey/v1/messages: a model call that names no bank, checked at SYS
-pub async fn post_messages(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn post_messages(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
     // The same as at a bank, for SYS
     messages_at_bank(&state, &headers, caller::SYSTEM_BANK_ID, body).await
 }
 
 // POST /gatey/v1/banks/{bank_id}/messages: a model call about one bank
-pub async fn post_messages_at_bank(State(state): State<Arc<AppState>>, Path(bank_id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn post_messages_at_bank(State(state): State<Arc<AppState>>, Path(bank_id): Path<String>, headers: HeaderMap, body: Body) -> Response {
     // Check and make the call for this bank
     messages_at_bank(&state, &headers, &bank_id, body).await
 }
 
 // Check the caller and the limits, make the call, and count its tokens
-async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, body: Bytes) -> Response {
+async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, body: Body) -> Response {
     // Who is calling and what they may do here; an answer is an error to give back as it is
     let access = match checked_access(state, headers, bank_id).await {
         // Known
@@ -258,6 +258,13 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
     let Some(anthropic_api_key) = state.settings.anthropic_api_key.as_deref() else {
         // Say the operator has not set it up
         return error_response(StatusCode::SERVICE_UNAVAILABLE, errors::MODELS_NOT_SET_UP);
+    };
+    // Read the body only now the caller is known, within the size and time limits
+    let body = match guard::read_body(headers, body, crate::MAX_MODEL_REQUEST_BYTES, guard::BODY_READ_TIME_LIMIT).await {
+        // Read
+        Ok(body) => body,
+        // Too large, too slow or broken
+        Err(error_answer) => return error_answer,
     };
     // The request as JSON, to read its model and whether it streams
     let Ok(mut request) = serde_json::from_slice::<Value>(&body) else {
@@ -458,19 +465,19 @@ fn passed_on_response(status: StatusCode, body: Body, content_type: Option<Heade
 }
 
 // POST /gatey/v1/messages/count_tokens: count the input tokens of a request that names no bank, checked at SYS
-pub async fn post_count_tokens(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn post_count_tokens(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
     // The same as at a bank, for SYS
     count_tokens_at_bank(&state, &headers, caller::SYSTEM_BANK_ID, body).await
 }
 
 // POST /gatey/v1/banks/{bank_id}/messages/count_tokens: count the input tokens of a request about one bank
-pub async fn post_count_tokens_at_bank(State(state): State<Arc<AppState>>, Path(bank_id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn post_count_tokens_at_bank(State(state): State<Arc<AppState>>, Path(bank_id): Path<String>, headers: HeaderMap, body: Body) -> Response {
     // Check and count for this bank
     count_tokens_at_bank(&state, &headers, &bank_id, body).await
 }
 
 // Check the caller, then pass the request to Anthropic's token counting; no model is called, so no limit is checked or counted
-async fn count_tokens_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, body: Bytes) -> Response {
+async fn count_tokens_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, body: Body) -> Response {
     // Who is calling and what they may do here; an answer is an error to give back as it is
     let access = match checked_access(state, headers, bank_id).await {
         // Known
@@ -487,6 +494,13 @@ async fn count_tokens_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &s
     let Some(anthropic_api_key) = state.settings.anthropic_api_key.as_deref() else {
         // Say the operator has not set it up
         return error_response(StatusCode::SERVICE_UNAVAILABLE, errors::MODELS_NOT_SET_UP);
+    };
+    // Read the body only now the caller is known, within the size and time limits
+    let body = match guard::read_body(headers, body, crate::MAX_MODEL_REQUEST_BYTES, guard::BODY_READ_TIME_LIMIT).await {
+        // Read
+        Ok(body) => body,
+        // Too large, too slow or broken
+        Err(error_answer) => return error_answer,
     };
     // The request must be JSON naming a model, as for a model call
     let names_a_model = serde_json::from_slice::<Value>(&body).ok().is_some_and(|request| request.get("model").and_then(Value::as_str).is_some());
@@ -698,6 +712,8 @@ mod tests {
             redis_client: redis::Client::open("redis://127.0.0.1:1").expect("a Redis address"),
             // A fixed key for the caller's id Anthropic sees
             user_id_key: TEST_KEY.to_string(),
+            // No answers kept yet
+            access_cache: caller::AccessCache::default(),
         }
     }
 
@@ -762,7 +778,7 @@ mod tests {
         // Any token: the fake accepts it
         headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer good"));
         // The request
-        let body = Bytes::from(serde_json::json!({ "model": model, "messages": [] }).to_string());
+        let body = Body::from(serde_json::json!({ "model": model, "messages": [] }).to_string());
         // Gatey's answer
         let response = count_tokens_at_bank(state, &headers, caller::SYSTEM_BANK_ID, body).await;
         // Its status
@@ -808,5 +824,41 @@ mod tests {
         let (status, body) = count_for(&state, "wrong").await;
         // Anthropic's own 400 and error
         assert_eq!((status, body["error"]["type"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request_error")));
+    }
+
+    // A request without a token is refused at once, without reading its body or calling OBP-API
+    #[tokio::test]
+    async fn a_request_without_a_token_is_refused_unread() {
+        // Gatey and its fakes
+        let mut state = gatey_with_fake_anthropic().await;
+        // An OBP-API that is not there: calling it would give 502, not 401
+        state.settings.obp_api_host = "http://127.0.0.1:1".to_string();
+        // Each handler that reads a body
+        for handler in ["messages", "count_tokens"] {
+            // A body that never finishes: reading it would wait for ever
+            let body = Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+            // No Authorization header
+            let headers = HeaderMap::new();
+            // Gatey's answer, which must come without waiting for the body
+            let answer = async {
+                // By handler
+                match handler {
+                    // A model call
+                    "messages" => messages_at_bank(&state, &headers, caller::SYSTEM_BANK_ID, body).await,
+                    // A token count
+                    _ => count_tokens_at_bank(&state, &headers, caller::SYSTEM_BANK_ID, body).await,
+                }
+            };
+            // Within five seconds
+            let response = tokio::time::timeout(std::time::Duration::from_secs(5), answer).await.expect("an answer without reading the body");
+            // Its status
+            let status = response.status();
+            // Its body
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("a body");
+            // As JSON
+            let answer: Value = serde_json::from_slice(&bytes).expect("JSON");
+            // 401, saying there is no token
+            assert_eq!((status, answer["message"].as_str()), (StatusCode::UNAUTHORIZED, Some(errors::NO_TOKEN)), "{handler}");
+        }
     }
 }

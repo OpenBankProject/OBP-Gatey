@@ -8,6 +8,8 @@ mod caller;
 mod docs;
 // Gatey's error messages
 mod errors;
+// Guards against load: body limits, time limits and load shedding
+mod guard;
 // The counters behind Gatey's limits
 mod limits;
 // Masking identifiers before text goes to a model, and unmasking them after
@@ -32,8 +34,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     // Turns values into HTTP responses
     response::{IntoResponse, Response},
-    // Allows larger request bodies on the model routes
-    extract::DefaultBodyLimit,
     // Defines routes
     routing::{get, post},
     // Turns a value into a JSON response
@@ -41,6 +41,8 @@ use axum::{
 };
 // json! builds JSON values in place
 use serde_json::json;
+// The places for requests answered at once
+use tokio::sync::Semaphore;
 
 // The largest request body a model call may have, as Anthropic's Messages API allows (images and PDFs included)
 const MAX_MODEL_REQUEST_BYTES: usize = 32 * 1024 * 1024;
@@ -57,6 +59,8 @@ pub(crate) struct AppState {
     pub(crate) redis_client: redis::Client,
     // The masking key, which also makes the caller's id Anthropic sees
     pub(crate) user_id_key: String,
+    // OBP-API's recent answers about callers, so a token is not checked on every request
+    pub(crate) access_cache: caller::AccessCache,
 }
 
 // The program starts here; tokio::main runs it on the async runtime
@@ -143,31 +147,47 @@ async fn main() -> anyhow::Result<()> {
         model_client: model_client()?,
         // Redis
         redis_client,
+        // No answers kept yet
+        access_cache: caller::AccessCache::default(),
     });
     // The routes, all under Gatey's own path prefix
-    let router = Router::new()
+    let quick_routes = Router::new()
         // Name and version
         .route("/gatey/v1/root", get(get_root))
         // Who is calling
         .route("/gatey/v1/caller", get(get_caller))
         // Who is calling, and what they may do at one bank
         .route("/gatey/v1/banks/:bank_id/caller", get(get_caller_at_bank))
-        // A model call that names no bank
-        .route("/gatey/v1/messages", post(messages::post_messages).layer(DefaultBodyLimit::max(MAX_MODEL_REQUEST_BYTES)))
-        // A model call about one bank
-        .route("/gatey/v1/banks/:bank_id/messages", post(messages::post_messages_at_bank).layer(DefaultBodyLimit::max(MAX_MODEL_REQUEST_BYTES)))
-        // Count the input tokens of a request that names no bank, as Anthropic's count_tokens does; the same body size as a model call
-        .route("/gatey/v1/messages/count_tokens", post(messages::post_count_tokens).layer(DefaultBodyLimit::max(MAX_MODEL_REQUEST_BYTES)))
-        // Count the input tokens of a request about one bank
-        .route("/gatey/v1/banks/:bank_id/messages/count_tokens", post(messages::post_count_tokens_at_bank).layer(DefaultBodyLimit::max(MAX_MODEL_REQUEST_BYTES)))
         // Gatey's Resource Docs
         .route("/gatey/v1/resource-docs", get(get_resource_docs))
         // Gatey's Glossary
         .route("/gatey/v1/glossary", get(get_glossary))
         // Give every handler the shared state
-        .with_state(state)
+        .with_state(state.clone())
         // Add /alive, /health and /status at the root, where monitoring looks for them
         .merge(status::router(status_state))
+        // Each of these must be answered within 30 seconds
+        .layer(axum::middleware::from_fn_with_state(guard::REQUEST_TIME_LIMIT, guard::time_limit));
+    // Model calls and token counts; each handler reads its body only after checking the caller
+    let model_routes = Router::new()
+        // A model call that names no bank
+        .route("/gatey/v1/messages", post(messages::post_messages))
+        // A model call about one bank
+        .route("/gatey/v1/banks/:bank_id/messages", post(messages::post_messages_at_bank))
+        // Count the input tokens of a request that names no bank, as Anthropic's count_tokens does; the same body size as a model call
+        .route("/gatey/v1/messages/count_tokens", post(messages::post_count_tokens))
+        // Count the input tokens of a request about one bank
+        .route("/gatey/v1/banks/:bank_id/messages/count_tokens", post(messages::post_count_tokens_at_bank))
+        // Give every handler the shared state
+        .with_state(state)
+        // A model call may take minutes before its answer starts
+        .layer(axum::middleware::from_fn_with_state(guard::MODEL_CALL_TIME_LIMIT, guard::time_limit));
+    // Every route together
+    let router = quick_routes
+        // With the model routes
+        .merge(model_routes)
+        // At most 1024 requests at once; any more are refused at once with 503
+        .layer(axum::middleware::from_fn_with_state(Arc::new(Semaphore::new(guard::MAX_REQUESTS_AT_ONCE)), guard::shed_load))
         // Time every request by method, route and status, for the Telemetry
         .layer(axum::middleware::from_fn(monitoring::time_request));
     // Open the port
@@ -237,8 +257,8 @@ pub(crate) async fn checked_access(state: &AppState, headers: &HeaderMap, bank_i
         // No usable token
         Err(_) => return Err(error_response(StatusCode::UNAUTHORIZED, errors::NO_TOKEN)),
     };
-    // Ask OBP-API what the token's owner may do here
-    match caller::access(&state.http_client, &state.settings.obp_api_host, &token, bank_id).await {
+    // Ask OBP-API what the token's owner may do here, unless it answered for this token moments ago
+    match caller::cached_access(&state.access_cache, &state.http_client, &state.settings.obp_api_host, &token, bank_id).await {
         // Known
         Ok(caller_access) => Ok(caller_access),
         // A bank id OBP could not have

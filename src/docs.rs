@@ -139,7 +139,7 @@ pub fn resource_docs(public_url: &str) -> Value {
                 // An example answer
                 json!({ "id": "msg_01XFDUDYJgAACzvnptvVoYEL", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [{ "type": "text", "text": "An OBP Consumer is an application registered with OBP-API." }], "stop_reason": "end_turn", "usage": { "input_tokens": 14, "output_tokens": 12 } }),
                 // The errors it can give
-                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::LIMIT_REACHED, errors::COST_NOT_COUNTED, errors::COUNTERS_UNAVAILABLE, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED],
+                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::REQUEST_TOO_LARGE, errors::REQUEST_TOO_SLOW,errors::LIMIT_REACHED, errors::COST_NOT_COUNTED, errors::COUNTERS_UNAVAILABLE, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED],
                 // Its tags
                 &["Gatey", "Model Calls"],
             ),
@@ -163,7 +163,7 @@ pub fn resource_docs(public_url: &str) -> Value {
                 // An example answer
                 json!({ "id": "msg_01XFDUDYJgAACzvnptvVoYEL", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [{ "type": "text", "text": "An OBP Consumer is an application registered with OBP-API." }], "stop_reason": "end_turn", "usage": { "input_tokens": 14, "output_tokens": 12 } }),
                 // The errors it can give
-                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::LIMIT_REACHED, errors::COST_NOT_COUNTED, errors::COUNTERS_UNAVAILABLE, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED, errors::INVALID_BANK_ID, errors::BANK_NOT_FOUND],
+                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::REQUEST_TOO_LARGE, errors::REQUEST_TOO_SLOW,errors::LIMIT_REACHED, errors::COST_NOT_COUNTED, errors::COUNTERS_UNAVAILABLE, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED, errors::INVALID_BANK_ID, errors::BANK_NOT_FOUND],
                 // Its tags
                 &["Gatey", "Model Calls"],
             ),
@@ -187,7 +187,7 @@ pub fn resource_docs(public_url: &str) -> Value {
                 // An example answer
                 json!({ "input_tokens": 14 }),
                 // The errors it can give
-                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED],
+                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::REQUEST_TOO_LARGE, errors::REQUEST_TOO_SLOW,errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED],
                 // Its tags
                 &["Gatey", "Model Calls"],
             ),
@@ -211,7 +211,7 @@ pub fn resource_docs(public_url: &str) -> Value {
                 // An example answer
                 json!({ "input_tokens": 14 }),
                 // The errors it can give
-                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED, errors::INVALID_BANK_ID, errors::BANK_NOT_FOUND],
+                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::REQUEST_TOO_LARGE, errors::REQUEST_TOO_SLOW,errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED, errors::INVALID_BANK_ID, errors::BANK_NOT_FOUND],
                 // Its tags
                 &["Gatey", "Model Calls"],
             ),
