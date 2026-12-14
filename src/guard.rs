@@ -36,6 +36,8 @@ pub const BODY_READ_TIME_LIMIT: Duration = Duration::from_secs(30);
 pub const REQUEST_TIME_LIMIT: Duration = Duration::from_secs(30);
 // The longest a model call may take to start its answer; a whole answer can take minutes
 pub const MODEL_CALL_TIME_LIMIT: Duration = Duration::from_secs(15 * 60);
+// The longest a model call may take in all, its answer or stream included
+pub const MODEL_CALL_TOTAL_TIME_LIMIT: Duration = Duration::from_secs(60 * 60);
 // The most requests Gatey answers at once
 pub const MAX_REQUESTS_AT_ONCE: usize = 1024;
 

@@ -53,7 +53,7 @@ pub(crate) struct AppState {
     pub(crate) settings: settings::Settings,
     // One HTTP client, reused for every call to OBP-API
     pub(crate) http_client: reqwest::Client,
-    // One HTTP client for model calls, with no overall time limit: a long answer can take many minutes
+    // One HTTP client for model calls; a long answer can take many minutes, but not more than an hour
     pub(crate) model_client: reqwest::Client,
     // Redis, for the counters; connections are made when needed
     pub(crate) redis_client: redis::Client,
@@ -143,7 +143,7 @@ async fn main() -> anyhow::Result<()> {
         user_id_key,
         // An HTTP client that gives up on OBP-API after 10 seconds
         http_client: obp_api_client()?,
-        // A client that gives up only if the model provider cannot be reached within 10 seconds
+        // A client that gives up if the model provider cannot be reached within 10 seconds, or the call takes over an hour
         model_client: model_client()?,
         // Redis
         redis_client,
@@ -204,10 +204,16 @@ fn obp_api_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()
 }
 
-// The client for model calls: no overall time limit, and follows no redirect
+// The client for model calls: Gatey's overall time limit, and follows no redirect
 fn model_client() -> reqwest::Result<reqwest::Client> {
+    // A stalled or slow call cannot hold a place or a connection for ever
+    model_client_within(guard::MODEL_CALL_TOTAL_TIME_LIMIT)
+}
+
+// A model client that ends any call, its streamed body included, after total
+pub(crate) fn model_client_within(total: std::time::Duration) -> reqwest::Result<reqwest::Client> {
     // reqwest keeps x-api-key on a redirect to another host, so none is followed
-    reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()
+    reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).timeout(total).redirect(reqwest::redirect::Policy::none()).build()
 }
 
 // GET /gatey/v1/root: Gatey's name and version; OBP-API's address is often internal, so it is not given

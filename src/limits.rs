@@ -3,7 +3,10 @@
 // Each period is one Redis key per limit, such as gatey:limit:<gatey_limit_id>:day:20261212, which expires once the period is over.
 // Before a request, one atomic Redis step reserves the most it can use (max_tokens and an estimate of the input) in every period, or refuses it when any period would go over; nothing is added on a refusal.
 // After the answer, each counter is put right by the difference between the reservation and the tokens Anthropic reported. So calls at the same moment cannot together take a counter past its value.
-// A stream limit counts the model calls (streamed or not) in progress at this moment. Its key goes up in the reservation and down when the call is settled.
+// A stream limit counts the model calls (streamed or not) in progress at this moment (DevOps security review of 14 Dec 2026, finding M2).
+// Its key, gatey:calls:<gatey_limit_id>, is a sorted set: one member per call in progress, scored by the last time the call said it was alive.
+// The reservation adds the call, settling removes it, and a call not heard of for STALE_CALL_SECONDS is dropped before counting, so a copy of Gatey that stops mid-call cannot hold a place for ever.
+// A live call says so every HEARTBEAT_SECONDS, so however long it lasts it keeps its place; the count is the set's size, which cannot go below 0.
 
 // Built once, on first use
 use std::sync::LazyLock;
@@ -18,30 +21,56 @@ use crate::caller::Limit;
 pub const TOKENS: &str = "tokens";
 // The unit of a limit that counts cost
 pub const COST: &str = "cost";
-// How long a stream counter is kept after it last went up, in seconds, so a copy of Gatey that stops mid-call cannot hold a place for ever
-const STREAM_COUNTER_SECONDS: i64 = 15 * 60;
+// How long a call keeps its place without saying it is alive, in seconds
+pub const STALE_CALL_SECONDS: i64 = 2 * 60;
+// How often a call in progress says it is alive, well within the stale age
+pub const HEARTBEAT_SECONDS: u64 = 30;
 
 // Checks every counter, then adds to all or none, in one atomic Redis step.
-// KEYS: token counters, then stream counters. ARGV: tokens, token counters,
-// then each key's most (-1: none) and seconds to keep. 0, or the key refused.
+// KEYS: token counters, then call sets. ARGV: tokens, token counters, the time
+// (ms), the stale time (ms), the call's id, then each key's most (-1: none)
+// and seconds to keep. Stale calls are dropped first. 0, or the key refused.
 static RESERVE: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
         r"
 local tokens = tonumber(ARGV[1])
 local counters = tonumber(ARGV[2])
 for i = 1, #KEYS do
-  local adding = tokens
-  if i > counters then adding = 1 end
-  local most = tonumber(ARGV[1 + 2 * i])
-  if most >= 0 and tonumber(redis.call('GET', KEYS[i]) or '0') + adding > most then
+  local most = tonumber(ARGV[4 + 2 * i])
+  local after
+  if i <= counters then
+    after = tonumber(redis.call('GET', KEYS[i]) or '0') + tokens
+  else
+    redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', '(' .. ARGV[4])
+    after = redis.call('ZCARD', KEYS[i]) + 1
+  end
+  if most >= 0 and after > most then
     return i
   end
 end
 for i = 1, #KEYS do
-  local adding = tokens
-  if i > counters then adding = 1 end
-  redis.call('INCRBY', KEYS[i], adding)
-  redis.call('EXPIRE', KEYS[i], tonumber(ARGV[2 + 2 * i]))
+  if i <= counters then
+    redis.call('INCRBY', KEYS[i], tokens)
+  else
+    redis.call('ZADD', KEYS[i], ARGV[3], ARGV[5])
+  end
+  redis.call('EXPIRE', KEYS[i], tonumber(ARGV[5 + 2 * i]))
+end
+return 0
+",
+    )
+});
+
+// Says a call is still alive: moves its time on in each set it is still in.
+// KEYS: call sets. ARGV: the time (ms), seconds to keep, the call's id.
+static HEARTBEAT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r"
+for i = 1, #KEYS do
+  redis.call('ZADD', KEYS[i], 'XX', ARGV[1], ARGV[3])
+  if redis.call('EXISTS', KEYS[i]) == 1 then
+    redis.call('EXPIRE', KEYS[i], tonumber(ARGV[2]))
+  end
 end
 return 0
 ",
@@ -49,20 +78,20 @@ return 0
 });
 
 // Puts token counters right and gives back places; expired keys stay gone.
-// KEYS as above. ARGV: tokens to add (below 0 takes off), token counters.
+// KEYS as above. ARGV: tokens to add (below 0 takes off), token counters,
+// the call's id, which is taken out of each call set it is still in.
 static SETTLE: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
         r"
 local difference = tonumber(ARGV[1])
 local counters = tonumber(ARGV[2])
 for i = 1, #KEYS do
-  local now = redis.call('GET', KEYS[i])
-  if now then
-    if i <= counters then
-      if difference ~= 0 then redis.call('INCRBY', KEYS[i], difference) end
-    elseif tonumber(now) > 0 then
-      redis.call('DECR', KEYS[i])
+  if i <= counters then
+    if difference ~= 0 and redis.call('EXISTS', KEYS[i]) == 1 then
+      redis.call('INCRBY', KEYS[i], difference)
     end
+  else
+    redis.call('ZREM', KEYS[i], ARGV[3])
   end
 end
 return 0
@@ -133,21 +162,23 @@ fn counter_key(gatey_limit_id: &str, period: &Period) -> String {
     format!("gatey:limit:{gatey_limit_id}:{}", period.key_suffix)
 }
 
-// The Redis key that counts one limit's streams
+// The Redis key of the set of one limit's calls in progress
 fn stream_key(gatey_limit_id: &str) -> String {
-    // gatey:streams:<id>
-    format!("gatey:streams:{gatey_limit_id}")
+    // gatey:calls:<id>; a new name, so the old counters cannot be misread
+    format!("gatey:calls:{gatey_limit_id}")
 }
 
 // What a model call holds under its limits until it is settled
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Reservation {
     // The token counters, one per period of each token limit
     counter_keys: Vec<String>,
-    // The stream counters, one per limit on calls at the same time
+    // The call sets, one per limit on calls at the same time
     stream_keys: Vec<String>,
     // The tokens added to each token counter
     tokens: i64,
+    // The call's own id, its member in each call set
+    call_id: String,
 }
 
 // Reading a reservation
@@ -156,6 +187,12 @@ impl Reservation {
     pub fn tokens(&self) -> i64 {
         // As added to each counter
         self.tokens
+    }
+
+    // Whether the call holds a place, and so must say it is alive
+    pub fn holds_places(&self) -> bool {
+        // At least one call set
+        !self.stream_keys.is_empty()
     }
 }
 
@@ -175,8 +212,8 @@ pub async fn reserve(connection: &mut redis::aio::MultiplexedConnection, limits:
         // Say which limit
         return Err(LimitError::CostNotCounted { gatey_limit_id: limit.gatey_limit_id.clone() });
     }
-    // What is reserved, if Redis agrees
-    let mut reservation = Reservation { tokens, ..Reservation::default() };
+    // What is reserved, if Redis agrees, with an id no other call has
+    let mut reservation = Reservation { tokens, call_id: uuid::Uuid::new_v4().to_string(), ..Reservation::default() };
     // For each key, its most and how long to keep it, in the script's order
     let mut key_args: Vec<i64> = Vec::new();
     // For each key, why the call is refused if that key would go over
@@ -197,8 +234,8 @@ pub async fn reserve(connection: &mut redis::aio::MultiplexedConnection, limits:
     for limit in limits.iter().filter(|limit| limit.max_concurrent_streams >= 0) {
         // Its key
         reservation.stream_keys.push(stream_key(&limit.gatey_limit_id));
-        // Its most, and how long to keep it if a copy of Gatey stops mid-call
-        key_args.extend([limit.max_concurrent_streams, STREAM_COUNTER_SECONDS]);
+        // Its most, and how long to keep it once no call says it is alive
+        key_args.extend([limit.max_concurrent_streams, STALE_CALL_SECONDS]);
         // Why, if this one would go over
         refusals.push(LimitError::TooManyStreams { gatey_limit_id: limit.gatey_limit_id.clone() });
     }
@@ -216,6 +253,8 @@ pub async fn reserve(connection: &mut redis::aio::MultiplexedConnection, limits:
     }
     // The tokens and the number of token counters
     invocation.arg(tokens).arg(reservation.counter_keys.len());
+    // The time, the time before which a call is stale, and the call's id
+    invocation.arg(at.timestamp_millis()).arg(at.timestamp_millis().saturating_sub(STALE_CALL_SECONDS * 1000)).arg(&reservation.call_id);
     // Each key's pair
     for value in key_args {
         // In order
@@ -248,6 +287,30 @@ pub async fn settle(connection: &mut redis::aio::MultiplexedConnection, reservat
     }
     // Below 0 when the call used less than was reserved
     invocation.arg(tokens_used.max(0).saturating_sub(reservation.tokens)).arg(reservation.counter_keys.len());
+    // Whose places to give back
+    invocation.arg(&reservation.call_id);
+    // Run it
+    invocation.invoke_async::<i64>(connection).await?;
+    // Done
+    Ok(())
+}
+
+// Say a call is still alive, so its places are not taken as stale
+pub async fn heartbeat(connection: &mut redis::aio::MultiplexedConnection, reservation: &Reservation, at: DateTime<Utc>) -> Result<(), LimitError> {
+    // No place is held, so nothing to keep
+    if !reservation.holds_places() {
+        // Done
+        return Ok(());
+    }
+    // The script call
+    let mut invocation = HEARTBEAT.prepare_invoke();
+    // Each call set
+    for key in &reservation.stream_keys {
+        // In order
+        invocation.key(key);
+    }
+    // The time, how long to keep each set, and the call's id
+    invocation.arg(at.timestamp_millis()).arg(STALE_CALL_SECONDS).arg(&reservation.call_id);
     // Run it
     invocation.invoke_async::<i64>(connection).await?;
     // Done
@@ -390,9 +453,116 @@ mod tests {
         settle(&mut connection, &second, 7000).await.expect("settled");
         // What they used
         assert_eq!(used_today(&mut connection, &limit).await, 8200);
-        // Both places are back
-        let streams: Option<i64> = redis::AsyncCommands::get(&mut connection, stream_key(&limit.gatey_limit_id)).await.expect("the stream counter");
-        // None left
-        assert_eq!(streams, Some(0));
+        // Both places are back: none left
+        assert_eq!(calls_in_progress(&mut connection, &limit).await, 0);
+    }
+
+    // The calls in progress under a limit, as Redis holds them
+    async fn calls_in_progress(connection: &mut redis::aio::MultiplexedConnection, limit: &Limit) -> i64 {
+        // The size of the limit's call set
+        redis::AsyncCommands::zcard(connection, stream_key(&limit.gatey_limit_id)).await.expect("the call set")
+    }
+
+    // One call at a time, and no token limit to get in the way
+    fn one_call_at_a_time() -> Limit {
+        // Only the places are limited
+        Limit { per_day: -1, max_concurrent_streams: 1, ..daily_limit() }
+    }
+
+    // A call that says it is alive keeps its place past the old 15 minutes
+    #[tokio::test]
+    async fn a_call_longer_than_fifteen_minutes_keeps_its_place() {
+        // Skip without Redis
+        let Some((_, mut connection)) = test_redis().await else {
+            // Say so
+            eprintln!("No Redis to test with: skipped.");
+            // Nothing to test
+            return;
+        };
+        // One call at a time
+        let limit = one_call_at_a_time();
+        // When the long call starts
+        let start = Utc::now();
+        // It takes the only place
+        let long_call = reserve(&mut connection, std::slice::from_ref(&limit), 100, start).await.expect("the long call");
+        // It says it is alive every 30 seconds for 20 minutes
+        for beat in 1..=40 {
+            // At each heartbeat's time
+            heartbeat(&mut connection, &long_call, start + chrono::Duration::seconds(beat * 30)).await.expect("a heartbeat");
+        }
+        // A call 20 minutes in is still refused: the place is held
+        let later = reserve(&mut connection, std::slice::from_ref(&limit), 100, start + chrono::Duration::minutes(20)).await;
+        // Refused for the places
+        assert_eq!(later.err(), Some(LimitError::TooManyStreams { gatey_limit_id: limit.gatey_limit_id.clone() }));
+        // Still exactly one call in progress
+        assert_eq!(calls_in_progress(&mut connection, &limit).await, 1);
+    }
+
+    // A call whose copy of Gatey stopped loses its place after the stale age
+    #[tokio::test]
+    async fn a_stopped_calls_place_is_freed_after_the_stale_age() {
+        // Skip without Redis
+        let Some((_, mut connection)) = test_redis().await else {
+            // Say so
+            eprintln!("No Redis to test with: skipped.");
+            // Nothing to test
+            return;
+        };
+        // One call at a time
+        let limit = one_call_at_a_time();
+        // When the stopped call started
+        let start = Utc::now();
+        // It takes the place, then never says it is alive again
+        reserve(&mut connection, std::slice::from_ref(&limit), 100, start).await.expect("the stopped call");
+        // Just before the stale age, the place is still held
+        let early = reserve(&mut connection, std::slice::from_ref(&limit), 100, start + chrono::Duration::seconds(STALE_CALL_SECONDS - 1)).await;
+        // Refused
+        assert!(matches!(early, Err(LimitError::TooManyStreams { .. })));
+        // Just after it, the place is free again
+        let late = reserve(&mut connection, std::slice::from_ref(&limit), 100, start + chrono::Duration::seconds(STALE_CALL_SECONDS + 1)).await;
+        // Reserved
+        assert!(late.is_ok());
+        // Only the new call is counted
+        assert_eq!(calls_in_progress(&mut connection, &limit).await, 1);
+    }
+
+    // Settling twice, or after a call was dropped as stale, cannot free extra places
+    #[tokio::test]
+    async fn the_count_of_calls_never_goes_below_zero() {
+        // Skip without Redis
+        let Some((_, mut connection)) = test_redis().await else {
+            // Say so
+            eprintln!("No Redis to test with: skipped.");
+            // Nothing to test
+            return;
+        };
+        // Two calls at a time
+        let limit = Limit { per_day: -1, ..daily_limit() };
+        // The time the calls start
+        let start = Utc::now();
+        // A call that is settled twice
+        let twice = reserve(&mut connection, std::slice::from_ref(&limit), 100, start).await.expect("a call");
+        // Once
+        settle(&mut connection, &twice, 10).await.expect("settled");
+        // And again
+        settle(&mut connection, &twice, 10).await.expect("settled again");
+        // None in progress, not -1
+        assert_eq!(calls_in_progress(&mut connection, &limit).await, 0);
+        // A call that stops, then is dropped as stale when another arrives
+        let stopped = reserve(&mut connection, std::slice::from_ref(&limit), 100, start).await.expect("the stopped call");
+        // After the stale age
+        let later = start + chrono::Duration::seconds(STALE_CALL_SECONDS + 1);
+        // The new call drops the stale one
+        reserve(&mut connection, std::slice::from_ref(&limit), 100, later).await.expect("a new call");
+        // The stopped call's copy of Gatey settles it late
+        settle(&mut connection, &stopped, 10).await.expect("settled late");
+        // Only the new call is counted
+        assert_eq!(calls_in_progress(&mut connection, &limit).await, 1);
+        // One more fits in the two places
+        reserve(&mut connection, std::slice::from_ref(&limit), 100, later).await.expect("the second place");
+        // But not a third
+        let third = reserve(&mut connection, std::slice::from_ref(&limit), 100, later).await;
+        // Refused for the places
+        assert!(matches!(third, Err(LimitError::TooManyStreams { .. })));
     }
 }

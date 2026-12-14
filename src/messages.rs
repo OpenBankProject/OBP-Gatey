@@ -174,6 +174,51 @@ impl StreamUsageReader {
 struct Settlement {
     // What is still to settle; None once settling has started
     pending: Option<PendingSettlement>,
+    // The task that says the call is alive, stopped when settling starts
+    heartbeat: Option<tokio::task::AbortHandle>,
+}
+
+// Say every HEARTBEAT_SECONDS that a call is alive, until the task is stopped
+fn start_heartbeat(redis_client: redis::Client, reservation: limits::Reservation) -> Option<tokio::task::AbortHandle> {
+    // A call that holds no place has nothing to keep alive
+    if !reservation.holds_places() {
+        // No task
+        return None;
+    }
+    // Outside a runtime nothing can be spawned
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    // In its own task, so a slow caller cannot hold it up
+    let task = runtime.spawn(async move {
+        // Kept between heartbeats, and made again after a failure
+        let mut connection: Option<redis::aio::MultiplexedConnection> = None;
+        // Until settling stops it
+        loop {
+            // Wait for the next heartbeat
+            tokio::time::sleep(std::time::Duration::from_secs(limits::HEARTBEAT_SECONDS)).await;
+            // Reach Redis, if not reached already
+            if connection.is_none() {
+                // A failure is noted, and tried again at the next heartbeat
+                match redis_client.get_multiplexed_tokio_connection().await {
+                    // Reached
+                    Ok(reached) => connection = Some(reached),
+                    // Not reached
+                    Err(error) => tracing::warn!("Could not reach Redis to keep a model call's place: {error}"),
+                }
+            }
+            // Say the call is alive
+            if let Some(reached) = connection.as_mut() {
+                // A failure drops the connection, so the next heartbeat makes a new one
+                if let Err(error) = limits::heartbeat(reached, &reservation, Utc::now()).await {
+                    // Note it
+                    tracing::warn!("Could not keep a model call's place: {error:?}");
+                    // Start again
+                    connection = None;
+                }
+            }
+        }
+    });
+    // Stopped through this
+    Some(task.abort_handle())
 }
 
 // A model call's reservation, and what to note about it
@@ -218,6 +263,11 @@ impl PendingSettlement {
 impl Settlement {
     // Start settling now; the handle says when it is done
     fn start(&mut self, tokens_used: Option<i64>) -> Option<tokio::task::JoinHandle<()>> {
+        // The call is over, so it no longer says it is alive
+        if let Some(heartbeat) = self.heartbeat.take() {
+            // Stopped at its next wait
+            heartbeat.abort();
+        }
         // Only the first time
         let pending = self.pending.take()?;
         // Outside a runtime nothing can be spawned; the keys expire in time
@@ -373,8 +423,12 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
         // A limit would be gone past, or Redis failed
         Err(limit_error) => return limit_error_response(limit_error),
     };
+    // While the call is in progress, it keeps its places by saying it is alive
+    let heartbeat = start_heartbeat(state.redis_client.clone(), reservation.clone());
     // Settled once, even if this handler is dropped from here on
     let settlement = Settlement {
+        // Stopped when the call is settled
+        heartbeat,
         // Everything still to settle
         pending: Some(PendingSettlement {
             // Gatey's Redis
@@ -988,9 +1042,9 @@ mod tests {
         // Up to five seconds
         for _ in 0..50 {
             // The calls in progress
-            let calls: Option<i64> = redis::AsyncCommands::get(connection, format!("gatey:streams:{gatey_limit_id}")).await.expect("the stream counter");
+            let calls: i64 = redis::AsyncCommands::zcard(connection, format!("gatey:calls:{gatey_limit_id}")).await.expect("the call set");
             // Settled
-            if calls == Some(0) {
+            if calls == 0 {
                 // Today's counter
                 let used: Option<i64> = redis::AsyncCommands::get(connection, format!("gatey:limit:{gatey_limit_id}:day:{}", Utc::now().format("%Y%m%d"))).await.expect("the counter");
                 // As a number
@@ -1065,6 +1119,32 @@ mod tests {
         // The caller goes away
         drop(body);
         // 25 input and all 5000 output, not the 1 output reported so far
+        assert_eq!(tokens_once_settled(&mut connection, &gatey_limit_id).await, 5025);
+    }
+
+    // A stream that stalls is ended by the overall time limit, and settles
+    #[tokio::test]
+    async fn a_stalled_stream_ends_at_the_overall_time_limit() {
+        // Skip without Redis
+        let Some((client, mut connection)) = limits::test_redis().await else {
+            // Say so
+            eprintln!("No Redis to test with: skipped.");
+            // Nothing to test
+            return;
+        };
+        // One call at a time
+        let (gatey_limit_id, limits) = one_call_at_a_time();
+        // Gatey with that limit, and a model client that gives up after a second
+        let state = AppState { model_client: crate::model_client_within(std::time::Duration::from_secs(1)).expect("a model client"), ..gatey_with_limits(limits, client).await };
+        // A stream that stops after its start and never ends
+        let response = call(&state, serde_json::json!({ "model": "cut", "max_tokens": 5000, "stream": true, "messages": [] })).await;
+        // It started
+        assert_eq!(response.status(), StatusCode::OK);
+        // Reading it all ends, with an error, well before the test gives up
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), axum::body::to_bytes(response.into_body(), usize::MAX)).await;
+        // Ended by the time limit, not by the test
+        assert!(matches!(read, Ok(Err(_))));
+        // The place is back, and the input and whole max_tokens are counted
         assert_eq!(tokens_once_settled(&mut connection, &gatey_limit_id).await, 5025);
     }
 }
