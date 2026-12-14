@@ -10,6 +10,8 @@ mod docs;
 mod errors;
 // The counters behind Gatey's limits
 mod limits;
+// Masking identifiers before text goes to a model, and unmasking them after
+mod masking;
 // Model calls
 mod messages;
 // Gatey's log cache and Telemetry, for Senti
@@ -70,6 +72,17 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(monitoring::StdoutAndCache)
         // Use it for the whole program
         .init();
+    // "gatey mask": only the masking endpoints, with no OBP-API, Redis or other settings needed
+    if std::env::args().nth(1).as_deref() == Some("mask") {
+        // GATEY_MASK_BIND if set, else the usual local address
+        let mask_bind = std::env::var("GATEY_MASK_BIND").ok().filter(|address| !address.trim().is_empty()).unwrap_or_else(|| masking::DEFAULT_BIND.to_string());
+        // GATEY_MASK_KEY if set, else the key file
+        let mask_key = std::env::var("GATEY_MASK_KEY").ok().filter(|key| !key.trim().is_empty());
+        // Serve them until the program is stopped
+        masking::prepare(mask_bind.trim(), mask_key.as_deref()).await?.await?;
+        // Stopped normally
+        return Ok(());
+    }
     // Read the settings, stopping with a clear message if one is missing
     let settings = settings::Settings::from_environment()?;
     // The monitoring endpoints first, on their own loopback listener, so a wrong address stops Gatey before it starts
@@ -91,6 +104,19 @@ async fn main() -> anyhow::Result<()> {
     }
     // The address to listen on: every interface, on the configured port
     let listen_address = format!("0.0.0.0:{}", settings.port);
+    // The masking endpoints, on their own loopback listener, when GATEY_MASK_BIND is set
+    if let Some(mask_bind) = settings.mask_bind.as_deref() {
+        // The listener, ready to serve; refused unless it is a loopback address
+        let mask_server = masking::prepare(mask_bind, settings.mask_key.as_deref()).await?;
+        // Served alongside Gatey
+        tokio::spawn(async move {
+            // Served until Gatey stops; a failure is logged
+            if let Err(error) = mask_server.await {
+                // Said as an error, so it is seen
+                tracing::error!(%error, "masking endpoints stopped");
+            }
+        });
+    }
     // Say where Gatey listens and which OBP-API it uses
     tracing::info!("Gatey listening on {listen_address}, using OBP-API at {}", settings.obp_api_host);
     // The state the status page needs, built before the settings move into the shared state

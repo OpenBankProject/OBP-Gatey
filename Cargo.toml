@@ -37,6 +37,14 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock", "s
 futures-util = "0.3"
 # The byte buffers those streams carry
 bytes = "1"
+# Keyed hashing (HMAC) for the masking placeholders
+hmac = "0.12"
+# SHA-256, the hash under that HMAC
+sha2 = "0.10"
+# Writing a hash as hex
+hex = "0.4"
+# Finding identifiers in text to mask
+regex = "1"
 
 [dev-dependencies]
 # Reading a response body in the monitoring tests

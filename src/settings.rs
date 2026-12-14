@@ -24,6 +24,10 @@ pub struct Settings {
     pub redis_url: String,
     // The loopback address the monitoring endpoints listen on, such as 127.0.0.1:8098, or None for no monitoring endpoints
     pub monitoring_bind: Option<String>,
+    // The loopback address the masking endpoints listen on, such as 127.0.0.1:8097, or None for no masking endpoints
+    pub mask_bind: Option<String>,
+    // The secret key behind the masking hashes, or None to use the key file (see masking::key); never printed
+    pub mask_key: Option<String>,
 }
 
 // Print the settings without the Anthropic API key
@@ -48,6 +52,10 @@ impl std::fmt::Debug for Settings {
             .field("redis_url", &self.redis_url)
             // Where the monitoring endpoints listen
             .field("monitoring_bind", &self.monitoring_bind)
+            // Where the masking endpoints listen
+            .field("mask_bind", &self.mask_bind)
+            // Only whether the masking key is set, never the key
+            .field("mask_key_set", &self.mask_key.is_some())
             // Done
             .finish()
     }
@@ -75,6 +83,10 @@ impl Settings {
         let redis_url = std::env::var("GATEY_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
         // GATEY_MONITORING_BIND is optional; without it Gatey serves no monitoring endpoints
         let monitoring_bind = std::env::var("GATEY_MONITORING_BIND").ok().map(|address| address.trim().to_string()).filter(|address| !address.is_empty());
+        // GATEY_MASK_BIND is optional; without it Gatey serves no masking endpoints
+        let mask_bind = std::env::var("GATEY_MASK_BIND").ok().map(|address| address.trim().to_string()).filter(|address| !address.is_empty());
+        // GATEY_MASK_KEY is optional; without it the masking key comes from a key file Gatey makes
+        let mask_key = std::env::var("GATEY_MASK_KEY").ok().map(|key| key.trim().to_string()).filter(|key| !key.is_empty());
         // Hand back the settings, with any trailing slash removed so paths can be appended safely
         Ok(Settings {
             // The port as read above
@@ -93,6 +105,10 @@ impl Settings {
             redis_url,
             // The monitoring address, if any
             monitoring_bind,
+            // The masking address, if any
+            mask_bind,
+            // The masking key, if any
+            mask_key,
         })
     }
 }
