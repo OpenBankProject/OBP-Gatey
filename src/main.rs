@@ -55,6 +55,8 @@ pub(crate) struct AppState {
     pub(crate) model_client: reqwest::Client,
     // Redis, for the counters; connections are made when needed
     pub(crate) redis_client: redis::Client,
+    // The masking key, which also makes the caller's id Anthropic sees
+    pub(crate) user_id_key: String,
 }
 
 // The program starts here; tokio::main runs it on the async runtime
@@ -127,10 +129,14 @@ async fn main() -> anyhow::Result<()> {
     let redis_client = redis::Client::open(settings.redis_url.as_str())?;
     // Say whether model calls are possible
     tracing::info!("Model calls are {}", if settings.anthropic_api_key.is_some() { "on, through the Anthropic API" } else { "off: GATEY_ANTHROPIC_API_KEY is not set" });
+    // The key behind the caller's id Anthropic sees; a bad key stops Gatey now
+    let user_id_key = masking::key(settings.mask_key.as_deref())?;
     // Build the shared state
     let state = Arc::new(AppState {
         // The settings
         settings,
+        // The key for the caller's id Anthropic sees
+        user_id_key,
         // An HTTP client that gives up on OBP-API after 10 seconds
         http_client: obp_api_client()?,
         // A client that gives up only if the model provider cannot be reached within 10 seconds

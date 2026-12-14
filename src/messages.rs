@@ -1,5 +1,6 @@
 // Model calls: POST /gatey/v1/messages and POST /gatey/v1/banks/{bank_id}/messages, and token counts: POST /gatey/v1/messages/count_tokens and POST /gatey/v1/banks/{bank_id}/messages/count_tokens.
-// The body is a request for Anthropic's Messages API, passed on unchanged with Gatey's own Anthropic API key. The caller's OBP token never leaves Gatey.
+// The body is a request for Anthropic's Messages API, passed on with Gatey's own Anthropic API key. The caller's OBP token never leaves Gatey.
+// A model call's metadata.user_id is always Gatey's keyed hash of the caller's consumer_id, so Anthropic can tell callers apart.
 // Before the call Gatey asks OBP-API whether the caller may use Gatey at that bank, and checks the limits that apply to the model asked for.
 // After the call it adds the tokens Anthropic reports to the counters. A streamed answer is passed on as it arrives, and its tokens are read from the stream.
 // A token count calls no model and costs nothing, so it needs CanUseGatey but checks and counts no limit.
@@ -259,13 +260,20 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
         return error_response(StatusCode::SERVICE_UNAVAILABLE, errors::MODELS_NOT_SET_UP);
     };
     // The request as JSON, to read its model and whether it streams
-    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+    let Ok(mut request) = serde_json::from_slice::<Value>(&body) else {
         // Not JSON
         return error_response(StatusCode::BAD_REQUEST, errors::INVALID_REQUEST_BODY);
     };
     // The model asked for
     let Some(model) = request.get("model").and_then(Value::as_str).map(str::to_string) else {
         // No model
+        return error_response(StatusCode::BAD_REQUEST, errors::INVALID_REQUEST_BODY);
+    };
+    // Tell Anthropic which caller this is, whatever the caller sent as its id
+    set_anthropic_user_id(&mut request, crate::masking::anthropic_user_id(&state.user_id_key, &access.consumer_id).as_deref());
+    // The body sent on is the request as Gatey changed it
+    let Ok(body) = serde_json::to_vec(&request).map(Bytes::from) else {
+        // It cannot be written back as JSON
         return error_response(StatusCode::BAD_REQUEST, errors::INVALID_REQUEST_BODY);
     };
     // Whether the answer is to be streamed
@@ -386,6 +394,28 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
     response
 }
 
+// Put Gatey's id for the caller in metadata.user_id, replacing the caller's own
+fn set_anthropic_user_id(request: &mut Value, user_id: Option<&str>) {
+    // Only an object has metadata; a model call is always one
+    let Some(request) = request.as_object_mut() else { return };
+    // The caller's metadata, made an object if it was missing or something else
+    let metadata = request.entry("metadata").or_insert_with(|| Value::Object(serde_json::Map::new()));
+    // Anything that is not an object cannot hold the id
+    if !metadata.is_object() {
+        // Start again with an empty object
+        *metadata = Value::Object(serde_json::Map::new());
+    }
+    // The object itself
+    let Some(metadata) = metadata.as_object_mut() else { return };
+    // Gatey's id, or none at all: the caller's own never goes on
+    match user_id {
+        // Replace whatever was there
+        Some(user_id) => metadata.insert("user_id".to_string(), Value::String(user_id.to_string())),
+        // Take the caller's out
+        None => metadata.remove("user_id"),
+    };
+}
+
 // A call to Anthropic at a path such as /v1/messages, with Gatey's key; the caller's Authorization header is never passed on
 fn anthropic_post(state: &AppState, headers: &HeaderMap, path: &str, anthropic_api_key: &str, body: Bytes) -> reqwest::RequestBuilder {
     // The caller's API version, if sent; otherwise Gatey's
@@ -398,7 +428,7 @@ fn anthropic_post(state: &AppState, headers: &HeaderMap, path: &str, anthropic_a
         .header("anthropic-version", anthropic_version)
         // The body is JSON
         .header(header::CONTENT_TYPE, "application/json")
-        // The body exactly as the caller sent it
+        // The body as Gatey passes it on
         .body(body);
     // Pass on the caller's beta features, if any
     match headers.get("anthropic-beta") {
@@ -666,7 +696,63 @@ mod tests {
             model_client: reqwest::Client::new(),
             // Not used by token counts
             redis_client: redis::Client::open("redis://127.0.0.1:1").expect("a Redis address"),
+            // A fixed key for the caller's id Anthropic sees
+            user_id_key: TEST_KEY.to_string(),
         }
+    }
+
+    // A masking key for the tests, long enough to be accepted
+    const TEST_KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    // Gatey's id for a consumer, as it goes into metadata.user_id
+    fn id_for(consumer_id: &str) -> String {
+        // Made with the test key
+        crate::masking::anthropic_user_id(TEST_KEY, consumer_id).expect("an id")
+    }
+
+    // A caller's own metadata.user_id is replaced, and other metadata is kept
+    #[test]
+    fn a_callers_own_user_id_is_replaced() {
+        // A request that names its own user and something else
+        let mut request = serde_json::json!({ "model": "m", "metadata": { "user_id": "someone-else", "other": 1 } });
+        // Gatey sets its own
+        set_anthropic_user_id(&mut request, Some(&id_for("c1")));
+        // Gatey's id, not the caller's
+        assert_eq!(request["metadata"]["user_id"].as_str(), Some(id_for("c1").as_str()));
+        // The rest of the metadata is left alone
+        assert_eq!(request["metadata"]["other"], 1);
+    }
+
+    // A request with no metadata, or metadata that is not an object, gets Gatey's id
+    #[test]
+    fn missing_or_wrong_metadata_gets_the_callers_id() {
+        // Each kind of request
+        for mut request in [serde_json::json!({ "model": "m" }), serde_json::json!({ "model": "m", "metadata": "x" })] {
+            // Gatey sets its own
+            set_anthropic_user_id(&mut request, Some(&id_for("c1")));
+            // It is there
+            assert_eq!(request["metadata"]["user_id"].as_str(), Some(id_for("c1").as_str()));
+        }
+    }
+
+    // Two consumers get different ids, and neither shows its consumer_id
+    #[test]
+    fn two_consumers_get_different_user_ids() {
+        // Two consumers' ids
+        let (first, second) = (id_for("consumer-one"), id_for("consumer-two"));
+        // Different
+        assert_ne!(first, second);
+        // Neither contains the consumer_id
+        assert!(!first.contains("consumer-one") && !second.contains("consumer-two"));
+    }
+
+    // The same consumer always gets the same id, and another key gives another
+    #[test]
+    fn the_same_consumer_always_gets_the_same_user_id() {
+        // Twice for the same consumer
+        assert_eq!(id_for("c1"), id_for("c1"));
+        // Another key gives another id
+        assert_ne!(id_for("c1"), crate::masking::anthropic_user_id("another-key-another-key-another-key", "c1").expect("an id"));
     }
 
     // Count tokens for a model name through Gatey, and give back the status and body

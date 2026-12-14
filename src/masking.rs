@@ -444,6 +444,18 @@ pub fn key(key_from_environment: Option<&str>) -> anyhow::Result<String> {
     Ok(new_key)
 }
 
+// The opaque id Anthropic sees for a caller: a keyed hash of its consumer_id.
+pub fn anthropic_user_id(key: &str, consumer_id: &str) -> Option<String> {
+    // HMAC takes a key of any length, but the error is still handled.
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).ok()?;
+    // A prefix of its own, so it never matches a masking hash.
+    mac.update(b"anthropic-user:");
+    // The Consumer, which Anthropic never sees.
+    mac.update(consumer_id.as_bytes());
+    // The hash in hex, with a prefix that says what it is.
+    Some(format!("gatey_consumer_{}", hex::encode(mac.finalize().into_bytes())))
+}
+
 // Bind the masking listener and make its masker; the answer is the server, to be awaited.
 pub async fn prepare(bind_address: &str, key_from_environment: Option<&str>) -> anyhow::Result<axum::serve::Serve<Router, Router>> {
     // The key first, so a bad key stops Gatey before it listens.
