@@ -1,8 +1,9 @@
 // Model calls: POST /gatey/v1/messages and POST /gatey/v1/banks/{bank_id}/messages, and token counts: POST /gatey/v1/messages/count_tokens and POST /gatey/v1/banks/{bank_id}/messages/count_tokens.
 // The body is a request for Anthropic's Messages API, passed on with Gatey's own Anthropic API key. The caller's OBP token never leaves Gatey.
 // A model call's metadata.user_id is always Gatey's keyed hash of the caller's consumer_id, so Anthropic can tell callers apart.
-// Before the call Gatey asks OBP-API whether the caller may use Gatey at that bank, and checks the limits that apply to the model asked for.
-// After the call it adds the tokens Anthropic reports to the counters. A streamed answer is passed on as it arrives, and its tokens are read from the stream.
+// Before the call Gatey asks OBP-API whether the caller may use Gatey at that bank, and reserves the most the call can use under the limits that apply to the model asked for.
+// After the call it puts the counters right with the tokens Anthropic reports. A streamed answer is passed on as it arrives, and its tokens are read from the stream.
+// If the call is cut short (a stream ends before its final usage, or the caller goes away), the reservation is kept, and the call's place is always given back.
 // A token count calls no model and costs nothing, so it needs CanUseGatey but checks and counts no limit.
 
 // Shared ownership of the state
@@ -81,6 +82,12 @@ impl Usage {
         // Input, cache and output
         self.input_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens + self.output_tokens
     }
+
+    // The input tokens, cached or not
+    fn input_total(&self) -> i64 {
+        // Everything but the output
+        self.input_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens
+    }
 }
 
 // Reads the tokens out of a streamed answer (Server-Sent Events) as its bytes go past, without changing them
@@ -90,6 +97,10 @@ pub struct StreamUsageReader {
     partial_line: Vec<u8>,
     // The tokens seen so far
     usage: Usage,
+    // Whether message_start has come, with the input's tokens
+    saw_message_start: bool,
+    // Whether message_delta has come, with the output's final total
+    saw_message_delta: bool,
 }
 
 // Feeding bytes to the reader
@@ -123,6 +134,8 @@ impl StreamUsageReader {
                 if let Some(usage) = event.get("message").and_then(|message| message.get("usage")) {
                     // Note it
                     self.usage.update_from(usage);
+                    // The input is known
+                    self.saw_message_start = true;
                 }
             }
             // Later events: the usage is at the top
@@ -131,6 +144,8 @@ impl StreamUsageReader {
                 if let Some(usage) = event.get("usage") {
                     // Note it
                     self.usage.update_from(usage);
+                    // The output's total is known
+                    self.saw_message_delta = true;
                 }
             }
             // Other events carry no usage
@@ -138,21 +153,35 @@ impl StreamUsageReader {
         }
     }
 
-    // The tokens seen so far
-    pub fn usage(&self) -> Usage {
-        // A copy
-        self.usage
+    // The tokens to count when the stream ends; None keeps the whole reservation
+    pub fn tokens_to_count(&self, max_tokens: i64) -> Option<i64> {
+        // Complete: what Anthropic reported
+        if self.saw_message_delta {
+            // Input and output
+            return Some(self.usage.total());
+        }
+        // Cut short: the input is known, but the output counts as the most
+        if self.saw_message_start {
+            // Never less than what was reported so far
+            return Some(self.usage.input_total().saturating_add(max_tokens.max(self.usage.output_tokens)));
+        }
+        // Nothing known: keep it all
+        None
     }
 }
 
-// What must happen when a request's answer is over: add its tokens, and give back the stream places it took
+// What must happen when a model call is over: settle its counters and place
 struct Settlement {
+    // What is still to settle; None once settling has started
+    pending: Option<PendingSettlement>,
+}
+
+// A model call's reservation, and what to note about it
+struct PendingSettlement {
     // Gatey's Redis
     redis_client: redis::Client,
-    // The limits that applied to the request
-    limits: Vec<caller::Limit>,
-    // The stream places taken, if the answer was streamed
-    stream_keys: Vec<String>,
+    // The tokens and place the call holds
+    reservation: limits::Reservation,
     // Who called, for the log
     consumer_id: String,
     // Which bank, for the log
@@ -162,26 +191,62 @@ struct Settlement {
 }
 
 // Settling up
-impl Settlement {
-    // Add the tokens and give back the stream places
-    async fn settle(self, usage: Usage) {
+impl PendingSettlement {
+    // Count the tokens used (None: the whole reservation) and give back the place
+    async fn settle(self, tokens_used: Option<i64>) {
+        // What is counted
+        let tokens = tokens_used.unwrap_or(self.reservation.tokens());
         // Note the call for whoever runs Gatey: who, where, which model and how many tokens (never a token or key)
-        tracing::info!(consumer_id = %self.consumer_id, bank_id = %self.bank_id, model = %self.model, tokens = usage.total(), "model call finished");
+        tracing::info!(consumer_id = %self.consumer_id, bank_id = %self.bank_id, model = %self.model, tokens, reported = tokens_used.is_some(), "model call finished");
         // Reach Redis
         match self.redis_client.get_multiplexed_tokio_connection().await {
-            // Reached
+            // Reached: settle; a failure leaves the reservation until the keys expire
             Ok(mut connection) => {
-                // Add the tokens
-                if let Err(error) = limits::record(&mut connection, &self.limits, usage.total(), Utc::now()).await {
-                    // The tokens could not be counted; note it
-                    tracing::warn!("Could not add a model call's tokens to the counters: {error:?}");
+                // Put the counters right and give back the place
+                if let Err(error) = limits::settle(&mut connection, &self.reservation, tokens).await {
+                    // Note it
+                    tracing::warn!("Could not settle a model call's tokens in the counters: {error:?}");
                 }
-                // Give back the stream places
-                limits::end_stream(&mut connection, &self.stream_keys).await;
             }
-            // Not reached: the counters miss this call, which is noted
-            Err(error) => tracing::warn!("Could not reach Redis to count a model call: {error}"),
+            // Not reached: the reservation stays until the keys expire, which is noted
+            Err(error) => tracing::warn!("Could not reach Redis to settle a model call: {error}"),
         }
+    }
+}
+
+// Settling once, in a task of its own, so a cancelled handler cannot stop it
+impl Settlement {
+    // Start settling now; the handle says when it is done
+    fn start(&mut self, tokens_used: Option<i64>) -> Option<tokio::task::JoinHandle<()>> {
+        // Only the first time
+        let pending = self.pending.take()?;
+        // Outside a runtime nothing can be spawned; the keys expire in time
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // Note it
+            tracing::warn!("Could not settle a model call: no runtime to settle it in");
+            // Nothing started
+            return None;
+        };
+        // In its own task, which runs on even if whoever waits for it goes away
+        Some(runtime.spawn(pending.settle(tokens_used)))
+    }
+
+    // Settle and wait until it is done
+    async fn settle(mut self, tokens_used: Option<i64>) {
+        // Started, unless it had been already
+        if let Some(settling) = self.start(tokens_used) {
+            // A failed task was already noted by settle, so nothing more to do
+            let _ = settling.await;
+        }
+    }
+}
+
+// A call dropped unsettled keeps its reservation and gives back its place
+impl Drop for Settlement {
+    // Settle once, in the background: drop cannot wait
+    fn drop(&mut self) {
+        // The whole reservation counts
+        self.start(None);
     }
 }
 
@@ -191,8 +256,10 @@ struct CountedStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     // Reads the tokens as the bytes pass
     reader: StreamUsageReader,
-    // What to do at the end; taken when it is done
-    settlement: Option<Settlement>,
+    // The request's max_tokens, counted as the output if the stream is cut short
+    max_tokens: i64,
+    // What to do at the end, which happens once
+    settlement: Settlement,
 }
 
 // Passing the bytes on
@@ -216,15 +283,12 @@ impl Stream for CountedStream {
 
 // The end of a stream, however it ends
 impl Drop for CountedStream {
-    // Settle up once
+    // Settle up once, in the background: drop cannot wait
     fn drop(&mut self) {
-        // Only if not settled yet
-        if let Some(settlement) = self.settlement.take() {
-            // The tokens seen
-            let usage = self.reader.usage();
-            // Settle in the background: drop cannot wait
-            tokio::spawn(settlement.settle(usage));
-        }
+        // The tokens reported, or the most it could have used if it was cut short
+        let tokens_used = self.reader.tokens_to_count(self.max_tokens);
+        // Started once; settlement's own drop then does nothing
+        self.settlement.start(tokens_used);
     }
 }
 
@@ -300,38 +364,30 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
             return error_response(StatusCode::SERVICE_UNAVAILABLE, errors::COUNTERS_UNAVAILABLE);
         }
     };
-    // Check the token and cost limits
-    if let Err(limit_error) = limits::check(&mut connection, &applying, Utc::now()).await {
-        // Refuse, saying why
-        return limit_error_response(limit_error);
-    }
-    // Take stream places, if the answer is streamed
-    let stream_keys = if streamed {
-        // Take a place under each limit on streams
-        match limits::start_stream(&mut connection, &applying).await {
-            // Taken
-            Ok(stream_keys) => stream_keys,
-            // Too many streams, or Redis failed
-            Err(limit_error) => return limit_error_response(limit_error),
-        }
-    } else {
-        // A whole answer takes no stream place
-        Vec::new()
+    // The most the answer may write, as the request asks
+    let max_tokens = request.get("max_tokens").and_then(Value::as_i64).unwrap_or(0).max(0);
+    // Reserve the most the call can use, and its place, or refuse it
+    let reservation = match limits::reserve(&mut connection, &applying, limits::tokens_to_reserve(max_tokens, body.len()), Utc::now()).await {
+        // Reserved
+        Ok(reservation) => reservation,
+        // A limit would be gone past, or Redis failed
+        Err(limit_error) => return limit_error_response(limit_error),
     };
-    // What to do when the answer is over
+    // Settled once, even if this handler is dropped from here on
     let settlement = Settlement {
-        // Gatey's Redis
-        redis_client: state.redis_client.clone(),
-        // The limits that applied
-        limits: applying,
-        // The places taken
-        stream_keys,
-        // Who called
-        consumer_id: access.consumer_id.clone(),
-        // Which bank
-        bank_id: access.bank_id.clone(),
-        // Which model
-        model,
+        // Everything still to settle
+        pending: Some(PendingSettlement {
+            // Gatey's Redis
+            redis_client: state.redis_client.clone(),
+            // What the call holds
+            reservation,
+            // Who called
+            consumer_id: access.consumer_id.clone(),
+            // Which bank
+            bank_id: access.bank_id.clone(),
+            // Which model
+            model,
+        }),
     };
 
     // Build the call to Anthropic's Messages API with Gatey's key
@@ -344,8 +400,8 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
         Err(error) => {
             // Note why
             tracing::warn!("Could not reach the Anthropic API: {error}");
-            // Give back the stream places; no tokens were used
-            settlement.settle(Usage::default()).await;
+            // Give back the reservation and place; no tokens were used
+            settlement.settle(Some(0)).await;
             // Say so
             return error_response(StatusCode::BAD_GATEWAY, errors::MODELS_UNAVAILABLE);
         }
@@ -360,7 +416,7 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
     // A streamed answer that started well: pass it on as it arrives, counting its tokens on the way
     let body = if streamed && status.is_success() {
         // Wrap Anthropic's stream
-        Body::from_stream(CountedStream { inner: Box::pin(anthropic_response.bytes_stream()), reader: StreamUsageReader::default(), settlement: Some(settlement) })
+        Body::from_stream(CountedStream { inner: Box::pin(anthropic_response.bytes_stream()), reader: StreamUsageReader::default(), max_tokens, settlement })
     } else {
         // A whole answer: read it all
         let answer = match anthropic_response.bytes().await {
@@ -370,8 +426,8 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
             Err(error) => {
                 // Note why
                 tracing::warn!("The Anthropic API's answer broke off: {error}");
-                // Nothing usable was delivered; give back the stream places
-                settlement.settle(Usage::default()).await;
+                // The model may have run, so the reservation is kept; the place goes back
+                settlement.settle(None).await;
                 // Say so
                 return error_response(StatusCode::BAD_GATEWAY, errors::MODELS_UNAVAILABLE);
             }
@@ -383,8 +439,8 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
             // Note it
             usage.update_from(reported);
         }
-        // Count the tokens and give back any stream places
-        settlement.settle(usage).await;
+        // Count the tokens and give back the place
+        settlement.settle(Some(usage.total())).await;
         // An error about Gatey's own account becomes Gatey's own error
         if let Some(own_error) = own_model_error(status, &answer) {
             // Instead of Anthropic's answer
@@ -638,7 +694,27 @@ mod tests {
             reader.feed(piece);
         }
         // 25 input, 100 from the cache and 12 output (the last total, not added to the first)
-        assert_eq!(reader.usage().total(), 137);
+        assert_eq!(reader.tokens_to_count(64000), Some(137));
+    }
+
+    // A stream cut before message_delta counts the input and the whole max_tokens
+    #[test]
+    fn a_stream_cut_before_message_delta_keeps_its_reservation() {
+        // Only the start and some text
+        let stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+        );
+        // Read it
+        let mut reader = StreamUsageReader::default();
+        // All at once
+        reader.feed(stream.as_bytes());
+        // 25 input and all 64000 output, not the 1 reported so far
+        assert_eq!(reader.tokens_to_count(64000), Some(64025));
+        // Before message_start nothing is known, so the whole reservation stays
+        assert_eq!(StreamUsageReader::default().tokens_to_count(64000), None);
     }
 
     // A whole answer's usage is read in the same way
@@ -656,6 +732,32 @@ mod tests {
 
     // A Gatey whose OBP-API lets anyone in and whose Anthropic answers by the model asked for
     async fn gatey_with_fake_anthropic() -> AppState {
+        // No limits, and a Redis that is not there
+        gatey_with_limits(serde_json::json!([]), redis::Client::open("redis://127.0.0.1:1").expect("a Redis address")).await
+    }
+
+    // The same, with these limits from OBP-API and this Redis
+    async fn gatey_with_limits(limits: Value, redis_client: redis::Client) -> AppState {
+        // Get My Gatey Access: every caller may use Gatey, within the limits
+        let access = serde_json::json!({ "consumer_id": "c1", "consumer_name": "Opey", "user_id": "u1", "application_only": false, "bank_id": "SYS", "can_use_gatey": true, "cost_currency": "EUR", "limits": limits }).to_string();
+        // Model calls: "cut" streams its start and stops; others are slow
+        let model_call = |body: Bytes| async move {
+            // The model asked for
+            let model = serde_json::from_slice::<Value>(&body).ok().and_then(|request| request.get("model").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+            // A stream that never reaches message_delta
+            if model == "cut" {
+                // Its start, reporting 25 input tokens
+                let start = Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n");
+                // Then nothing more
+                let stream = futures_util::StreamExt::chain(futures_util::stream::iter([Ok::<_, std::io::Error>(start)]), futures_util::stream::pending());
+                // As Server-Sent Events
+                return ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream)).into_response();
+            }
+            // Longer than any caller in the tests waits
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            // A small answer
+            r#"{"usage":{"input_tokens":1,"output_tokens":1}}"#.into_response()
+        };
         // Anthropic's answer for each model name the tests use
         let count_tokens = |body: Bytes| async move {
             // The model asked for
@@ -677,12 +779,11 @@ mod tests {
         // One fake for OBP-API and Anthropic together
         let fake = axum::Router::new()
             // Get My Gatey Access: every caller may use Gatey
-            .route(
-                "/obp/v7.0.0/banks/:bank_id/my/gatey-access",
-                axum::routing::get(|| async { r#"{"consumer_id":"c1","consumer_name":"Opey","user_id":"u1","application_only":false,"bank_id":"SYS","can_use_gatey":true,"cost_currency":"EUR","limits":[]}"# }),
-            )
+            .route("/obp/v7.0.0/banks/:bank_id/my/gatey-access", axum::routing::get(move || async move { access }))
             // Anthropic's token counting
-            .route("/v1/messages/count_tokens", axum::routing::post(count_tokens));
+            .route("/v1/messages/count_tokens", axum::routing::post(count_tokens))
+            // Anthropic's model calls
+            .route("/v1/messages", axum::routing::post(model_call));
         // Listen on any free port
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a free port");
         // The fake's address
@@ -708,8 +809,8 @@ mod tests {
             http_client: reqwest::Client::new(),
             // For the fake Anthropic
             model_client: reqwest::Client::new(),
-            // Not used by token counts
-            redis_client: redis::Client::open("redis://127.0.0.1:1").expect("a Redis address"),
+            // The counters
+            redis_client,
             // A fixed key for the caller's id Anthropic sees
             user_id_key: TEST_KEY.to_string(),
             // No answers kept yet
@@ -860,5 +961,110 @@ mod tests {
             // 401, saying there is no token
             assert_eq!((status, answer["message"].as_str()), (StatusCode::UNAUTHORIZED, Some(errors::NO_TOKEN)), "{handler}");
         }
+    }
+
+    // 1000000 tokens a day and one call at a time, with an id of its own
+    fn one_call_at_a_time() -> (String, Value) {
+        // A fresh id
+        let gatey_limit_id = uuid::Uuid::new_v4().to_string();
+        // As OBP-API gives it
+        let limits = serde_json::json!([{ "gatey_limit_id": gatey_limit_id, "unit": "tokens", "model_group": null, "per_minute": -1, "per_hour": -1, "per_day": 1_000_000, "per_month": -1, "max_concurrent_streams": 1 }]);
+        // Both
+        (gatey_limit_id, limits)
+    }
+
+    // A model call through Gatey with this body
+    async fn call(state: &AppState, request: Value) -> Response {
+        // Any token: the fake accepts it
+        let mut headers = HeaderMap::new();
+        // As a bearer token
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer good"));
+        // Gatey's answer
+        messages_at_bank(state, &headers, caller::SYSTEM_BANK_ID, Body::from(request.to_string())).await
+    }
+
+    // Wait until the call's place is back, then give today's tokens
+    async fn tokens_once_settled(connection: &mut redis::aio::MultiplexedConnection, gatey_limit_id: &str) -> i64 {
+        // Up to five seconds
+        for _ in 0..50 {
+            // The calls in progress
+            let calls: Option<i64> = redis::AsyncCommands::get(connection, format!("gatey:streams:{gatey_limit_id}")).await.expect("the stream counter");
+            // Settled
+            if calls == Some(0) {
+                // Today's counter
+                let used: Option<i64> = redis::AsyncCommands::get(connection, format!("gatey:limit:{gatey_limit_id}:day:{}", Utc::now().format("%Y%m%d"))).await.expect("the counter");
+                // As a number
+                return used.unwrap_or(0);
+            }
+            // Not yet
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // Never settled
+        panic!("The call's place was never given back.");
+    }
+
+    // A whole-answer call takes a place, and still settles if its caller leaves
+    #[tokio::test]
+    async fn a_call_whose_handler_is_dropped_still_settles_and_gives_back_its_place() {
+        // Skip without Redis
+        let Some((client, mut connection)) = limits::test_redis().await else {
+            // Say so
+            eprintln!("No Redis to test with: skipped.");
+            // Nothing to test
+            return;
+        };
+        // One call at a time
+        let (gatey_limit_id, limits) = one_call_at_a_time();
+        // Gatey with that limit
+        let state = gatey_with_limits(limits, client).await;
+        // A slow call, not streamed
+        let request = serde_json::json!({ "model": "slow", "max_tokens": 1000, "messages": [] });
+        // The caller gives up after one second
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), call(&state, request.clone()));
+        // A second call while the first is in progress
+        let second = async {
+            // Once the first has its place
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            // Gatey's answer
+            call(&state, request.clone()).await
+        };
+        // Both together
+        let (first, second) = tokio::join!(first, second);
+        // The first was given up
+        assert!(first.is_err());
+        // The second was refused: non-streamed calls count against the limit too
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        // The first's place is back, and its whole reservation is counted
+        assert!(tokens_once_settled(&mut connection, &gatey_limit_id).await >= 1000);
+    }
+
+    // A stream cut before message_delta counts the input and the whole max_tokens
+    #[tokio::test]
+    async fn a_stream_dropped_before_message_delta_keeps_its_reservation() {
+        // Skip without Redis
+        let Some((client, mut connection)) = limits::test_redis().await else {
+            // Say so
+            eprintln!("No Redis to test with: skipped.");
+            // Nothing to test
+            return;
+        };
+        // One call at a time
+        let (gatey_limit_id, limits) = one_call_at_a_time();
+        // Gatey with that limit
+        let state = gatey_with_limits(limits, client).await;
+        // A stream that stops after its start
+        let response = call(&state, serde_json::json!({ "model": "cut", "max_tokens": 5000, "stream": true, "messages": [] })).await;
+        // It started
+        assert_eq!(response.status(), StatusCode::OK);
+        // The answer's body
+        let mut body = response.into_body();
+        // Its first piece arrives
+        let first = http_body_util::BodyExt::frame(&mut body).await;
+        // The start of the stream
+        assert!(matches!(first, Some(Ok(_))));
+        // The caller goes away
+        drop(body);
+        // 25 input and all 5000 output, not the 1 output reported so far
+        assert_eq!(tokens_once_settled(&mut connection, &gatey_limit_id).await, 5025);
     }
 }
