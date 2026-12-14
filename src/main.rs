@@ -85,6 +85,8 @@ async fn main() -> anyhow::Result<()> {
     }
     // Read the settings, stopping with a clear message if one is missing
     let settings = settings::Settings::from_environment()?;
+    // The state the status pages need, built before the settings move into the shared state
+    let status_state = status::StatusState::new(&settings);
     // The monitoring endpoints first, on their own loopback listener, so a wrong address stops Gatey before it starts
     if let Some(monitoring_bind) = settings.monitoring_bind.as_deref() {
         // Refused unless it is a loopback address
@@ -93,10 +95,12 @@ async fn main() -> anyhow::Result<()> {
         let monitoring_address = monitoring_listener.local_addr()?;
         // Said once at start-up
         tracing::info!(%monitoring_address, "monitoring endpoints listening (this machine only)");
+        // The log cache and Telemetry, and the full status report with its details
+        let monitoring_routes = monitoring::router().merge(status::monitoring_router(status_state.clone()));
         // Served alongside Gatey
         tokio::spawn(async move {
             // Served until Gatey stops; a failure is logged, and Gatey carries on without them
-            if let Err(error) = axum::serve(monitoring_listener, monitoring::router()).await {
+            if let Err(error) = axum::serve(monitoring_listener, monitoring_routes).await {
                 // Said as an error, so it is seen
                 tracing::error!(%error, "monitoring endpoints stopped");
             }
@@ -119,8 +123,6 @@ async fn main() -> anyhow::Result<()> {
     }
     // Say where Gatey listens and which OBP-API it uses
     tracing::info!("Gatey listening on {listen_address}, using OBP-API at {}", settings.obp_api_host);
-    // The state the status page needs, built before the settings move into the shared state
-    let status_state = status::StatusState::new(&settings);
     // Redis's address, checked now so a mistake stops Gatey at once (no connection is made yet)
     let redis_client = redis::Client::open(settings.redis_url.as_str())?;
     // Say whether model calls are possible
@@ -130,15 +132,15 @@ async fn main() -> anyhow::Result<()> {
         // The settings
         settings,
         // An HTTP client that gives up on OBP-API after 10 seconds
-        http_client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?,
+        http_client: obp_api_client()?,
         // A client that gives up only if the model provider cannot be reached within 10 seconds
-        model_client: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?,
+        model_client: model_client()?,
         // Redis
         redis_client,
     });
     // The routes, all under Gatey's own path prefix
     let router = Router::new()
-        // Version and OBP-API host
+        // Name and version
         .route("/gatey/v1/root", get(get_root))
         // Who is calling
         .route("/gatey/v1/caller", get(get_caller))
@@ -170,9 +172,21 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-// GET /gatey/v1/root: Gatey's name, version and the OBP-API it uses
-async fn get_root(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    // Answer with fixed facts and the configured OBP-API
+// The client for OBP-API: gives up after 10 seconds and follows no redirect
+fn obp_api_client() -> reqwest::Result<reqwest::Client> {
+    // A redirect could send the caller's token somewhere else, so none is followed
+    reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()
+}
+
+// The client for model calls: no overall time limit, and follows no redirect
+fn model_client() -> reqwest::Result<reqwest::Client> {
+    // reqwest keeps x-api-key on a redirect to another host, so none is followed
+    reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()
+}
+
+// GET /gatey/v1/root: Gatey's name and version; OBP-API's address is often internal, so it is not given
+async fn get_root() -> Json<serde_json::Value> {
+    // Answer with fixed facts
     Json(json!({
         // The short name
         "name": "Gatey",
@@ -180,8 +194,6 @@ async fn get_root(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
         "description": "Gatey, the OBP AI Gateway",
         // The version from Cargo.toml
         "version": env!("CARGO_PKG_VERSION"),
-        // The OBP-API Gatey asks about callers, permissions and limits
-        "obp_api_host": state.settings.obp_api_host,
     }))
 }
 
@@ -262,4 +274,42 @@ async fn get_glossary() -> Json<serde_json::Value> {
 pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
     // The status, and a body with the same code and the message
     (status, Json(json!({ "code": status.as_u16(), "message": message }))).into_response()
+}
+
+// Tests for the clients and the root
+#[cfg(test)]
+mod tests {
+    // Use the functions above
+    use super::*;
+
+    // Neither client follows a redirect, so no token or key goes to another host
+    #[tokio::test]
+    async fn neither_client_follows_a_redirect() {
+        // A fake server whose one path redirects elsewhere
+        let fake = Router::new().route("/start", get(|| async { (StatusCode::FOUND, [("location", "http://127.0.0.1:1/elsewhere")]) }));
+        // Listen on any free port
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        // The fake's address
+        let start_url = format!("http://{}/start", listener.local_addr().expect("an address"));
+        // Serve the fake in the background
+        tokio::spawn(async move { axum::serve(listener, fake).await.expect("the fake serves") });
+        // Each client sees the redirect itself, not where it leads
+        for client in [obp_api_client().expect("the OBP-API client"), model_client().expect("the model client")] {
+            // Ask the fake
+            let response = client.get(&start_url).send().await.expect("an answer");
+            // The 302 comes back as it is
+            assert_eq!(response.status().as_u16(), 302);
+        }
+    }
+
+    // The root gives no OBP-API address
+    #[tokio::test]
+    async fn the_root_names_no_obp_api_address() {
+        // The root's answer
+        let Json(root) = get_root().await;
+        // No obp_api_host
+        assert!(root.get("obp_api_host").is_none());
+        // The version is still there
+        assert_eq!(root["version"], env!("CARGO_PKG_VERSION"));
+    }
 }

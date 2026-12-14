@@ -370,6 +370,11 @@ async fn messages_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &str, 
         }
         // Count the tokens and give back any stream places
         settlement.settle(usage).await;
+        // An error about Gatey's own account becomes Gatey's own error
+        if let Some(own_error) = own_model_error(status, &answer) {
+            // Instead of Anthropic's answer
+            return own_error;
+        }
         // Pass the answer on unchanged
         Body::from(answer)
     };
@@ -490,8 +495,46 @@ async fn count_tokens_at_bank(state: &AppState, headers: &HeaderMap, bank_id: &s
             return error_response(StatusCode::BAD_GATEWAY, errors::MODELS_UNAVAILABLE);
         }
     };
+    // An error about Gatey's own account becomes Gatey's own error
+    if let Some(own_error) = own_model_error(status, &answer) {
+        // Instead of Anthropic's answer
+        return own_error;
+    }
     // Pass the answer on unchanged
     passed_on_response(status, Body::from(answer), content_type, request_id)
+}
+
+// Gatey's own error for an Anthropic error about Gatey's account, not the caller's request; None otherwise
+fn own_model_error(status: StatusCode, answer: &[u8]) -> Option<Response> {
+    // A success is passed on
+    if status.is_success() {
+        // Nothing to replace
+        return None;
+    }
+    // Anthropic's error, if the answer has one
+    let error = serde_json::from_slice::<Value>(answer).ok().and_then(|answer_json| answer_json.get("error").cloned()).unwrap_or(Value::Null);
+    // Its type, such as rate_limit_error
+    let error_type = error.get("type").and_then(Value::as_str).unwrap_or("");
+    // Its message, where a low credit balance is named
+    let message = error.get("message").and_then(Value::as_str).unwrap_or("").to_lowercase();
+    // Which of Gatey's errors it becomes
+    let (gatey_status, gatey_message) = if status.is_server_error() {
+        // Anthropic failed or is overloaded
+        (StatusCode::BAD_GATEWAY, errors::MODEL_PROVIDER_FAILED)
+    } else if status == StatusCode::TOO_MANY_REQUESTS || error_type == "rate_limit_error" {
+        // The organisation's rate limits, not the caller's Gatey limits
+        (StatusCode::TOO_MANY_REQUESTS, errors::MODEL_PROVIDER_BUSY)
+    } else if matches!(status.as_u16(), 401 | 402 | 403) || matches!(error_type, "authentication_error" | "permission_error" | "billing_error") || message.contains("credit balance") {
+        // Gatey's key, credit or billing
+        (StatusCode::SERVICE_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED)
+    } else {
+        // About the caller's request: passed on as it is
+        return None;
+    };
+    // Anthropic's own words, for whoever runs Gatey
+    tracing::warn!(anthropic_status = status.as_u16(), anthropic_answer = %String::from_utf8_lossy(answer), "The Anthropic API refused a call because of Gatey's own account or its own failure");
+    // Gatey's error in their place
+    Some(error_response(gatey_status, gatey_message))
 }
 
 // The answer for a limit that stops a request
@@ -565,5 +608,119 @@ mod tests {
         usage.update_from(&usage_json);
         // 10 + 5 + 20
         assert_eq!(usage.total(), 35);
+    }
+
+    // A Gatey whose OBP-API lets anyone in and whose Anthropic answers by the model asked for
+    async fn gatey_with_fake_anthropic() -> AppState {
+        // Anthropic's answer for each model name the tests use
+        let count_tokens = |body: Bytes| async move {
+            // The model asked for
+            let model = serde_json::from_slice::<Value>(&body).ok().and_then(|request| request.get("model").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+            // As Anthropic answers in each case
+            let (status, answer) = match model.as_str() {
+                // Gatey's credit has run out
+                "credit" => (400, r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#),
+                // The organisation's rate limit
+                "rate" => (429, r#"{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#),
+                // Anthropic is overloaded
+                "down" => (529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#),
+                // Something wrong with the caller's request
+                _ => (400, r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages: field required"}}"#),
+            };
+            // With the status
+            (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), answer)
+        };
+        // One fake for OBP-API and Anthropic together
+        let fake = axum::Router::new()
+            // Get My Gatey Access: every caller may use Gatey
+            .route(
+                "/obp/v7.0.0/banks/:bank_id/my/gatey-access",
+                axum::routing::get(|| async { r#"{"consumer_id":"c1","consumer_name":"Opey","user_id":"u1","application_only":false,"bank_id":"SYS","can_use_gatey":true,"cost_currency":"EUR","limits":[]}"# }),
+            )
+            // Anthropic's token counting
+            .route("/v1/messages/count_tokens", axum::routing::post(count_tokens));
+        // Listen on any free port
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        // The fake's address
+        let fake_host = format!("http://{}", listener.local_addr().expect("an address"));
+        // Serve the fake in the background
+        tokio::spawn(async move { axum::serve(listener, fake).await.expect("the fake serves") });
+        // Gatey, using the fake for both
+        AppState {
+            // The settings the handler reads
+            settings: crate::settings::Settings {
+                port: 0,
+                obp_api_host: fake_host.clone(),
+                public_url: "https://gatey.example.com".to_string(),
+                anthropic_api_key: Some("test-key".to_string()),
+                anthropic_url: fake_host,
+                anthropic_version: "2023-06-01".to_string(),
+                redis_url: "redis://127.0.0.1:1".to_string(),
+                monitoring_bind: None,
+                mask_bind: None,
+                mask_key: None,
+            },
+            // Plain clients
+            http_client: reqwest::Client::new(),
+            // For the fake Anthropic
+            model_client: reqwest::Client::new(),
+            // Not used by token counts
+            redis_client: redis::Client::open("redis://127.0.0.1:1").expect("a Redis address"),
+        }
+    }
+
+    // Count tokens for a model name through Gatey, and give back the status and body
+    async fn count_for(state: &AppState, model: &str) -> (StatusCode, Value) {
+        // The caller's token
+        let mut headers = HeaderMap::new();
+        // Any token: the fake accepts it
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer good"));
+        // The request
+        let body = Bytes::from(serde_json::json!({ "model": model, "messages": [] }).to_string());
+        // Gatey's answer
+        let response = count_tokens_at_bank(state, &headers, caller::SYSTEM_BANK_ID, body).await;
+        // Its status
+        let status = response.status();
+        // Its body
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("a body");
+        // As JSON
+        (status, serde_json::from_slice(&bytes).expect("JSON"))
+    }
+
+    // A credit balance error from Anthropic reaches the caller as a GATEY- error
+    #[tokio::test]
+    async fn a_credit_balance_error_becomes_a_gatey_error() {
+        // Gatey and its fakes
+        let state = gatey_with_fake_anthropic().await;
+        // Anthropic says the credit is too low
+        let (status, body) = count_for(&state, "credit").await;
+        // Gatey's own error, with no word from Anthropic
+        assert_eq!((status, body["message"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some(errors::MODEL_ACCOUNT_REFUSED)));
+    }
+
+    // The organisation's rate limits and Anthropic's own failures become Gatey's errors
+    #[tokio::test]
+    async fn rate_limits_and_failures_at_anthropic_become_gatey_errors() {
+        // Gatey and its fakes
+        let state = gatey_with_fake_anthropic().await;
+        // A rate limit
+        let (status, body) = count_for(&state, "rate").await;
+        // Gatey's own 429
+        assert_eq!((status, body["message"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some(errors::MODEL_PROVIDER_BUSY)));
+        // Overloaded
+        let (status, body) = count_for(&state, "down").await;
+        // Gatey's own 502
+        assert_eq!((status, body["message"].as_str()), (StatusCode::BAD_GATEWAY, Some(errors::MODEL_PROVIDER_FAILED)));
+    }
+
+    // An error about the caller's request is passed on as Anthropic gave it
+    #[tokio::test]
+    async fn an_error_about_the_request_is_passed_on() {
+        // Gatey and its fakes
+        let state = gatey_with_fake_anthropic().await;
+        // A request Anthropic finds wrong
+        let (status, body) = count_for(&state, "wrong").await;
+        // Anthropic's own 400 and error
+        assert_eq!((status, body["error"]["type"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request_error")));
     }
 }

@@ -25,3 +25,9 @@ pub const COUNTERS_UNAVAILABLE: &str = "GATEY-10010: Gatey could not reach its c
 pub const INVALID_REQUEST_BODY: &str = "GATEY-10011: Invalid request body. Send a JSON Messages request with a model, as for Anthropic's Messages API.";
 // The model provider could not be reached
 pub const MODELS_UNAVAILABLE: &str = "GATEY-10012: Gatey could not reach the model provider. Try again later.";
+// The model provider refused Gatey's own account: its key, credit or billing
+pub const MODEL_ACCOUNT_REFUSED: &str = "GATEY-10013: The model provider refused Gatey's own account, for example because its credit has run out. This is not a problem with your request. Ask the operator to check Gatey's model provider account.";
+// The model provider's limits for Gatey's own account are reached
+pub const MODEL_PROVIDER_BUSY: &str = "GATEY-10014: Gatey has reached the model provider's rate limits for its own account. This is not one of your Gatey limits. Try again in a minute.";
+// The model provider failed or is overloaded
+pub const MODEL_PROVIDER_FAILED: &str = "GATEY-10015: The model provider failed to answer, or is overloaded. Try again later.";

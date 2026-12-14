@@ -76,9 +76,9 @@ pub fn resource_docs(public_url: &str) -> Value {
             // The title
             "Get Gatey Root",
             // What it does
-            "Returns Gatey's version and the OBP-API it uses. No authentication is needed. See the Glossary item Gatey.",
+            "Returns Gatey's name and version. No authentication is needed. See the Glossary item Gatey.",
             // An example answer
-            json!({ "name": "Gatey", "description": "Gatey, the OBP AI Gateway", "version": "0.1.0", "obp_api_host": "https://obp.example.com" }),
+            json!({ "name": "Gatey", "description": "Gatey, the OBP AI Gateway", "version": "0.1.0" }),
             // It cannot fail in a way the caller can act on
             &[],
             // Its tag
@@ -139,7 +139,7 @@ pub fn resource_docs(public_url: &str) -> Value {
                 // An example answer
                 json!({ "id": "msg_01XFDUDYJgAACzvnptvVoYEL", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [{ "type": "text", "text": "An OBP Consumer is an application registered with OBP-API." }], "stop_reason": "end_turn", "usage": { "input_tokens": 14, "output_tokens": 12 } }),
                 // The errors it can give
-                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::LIMIT_REACHED, errors::COST_NOT_COUNTED, errors::COUNTERS_UNAVAILABLE, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE],
+                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::LIMIT_REACHED, errors::COST_NOT_COUNTED, errors::COUNTERS_UNAVAILABLE, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED],
                 // Its tags
                 &["Gatey", "Model Calls"],
             ),
@@ -163,7 +163,7 @@ pub fn resource_docs(public_url: &str) -> Value {
                 // An example answer
                 json!({ "id": "msg_01XFDUDYJgAACzvnptvVoYEL", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [{ "type": "text", "text": "An OBP Consumer is an application registered with OBP-API." }], "stop_reason": "end_turn", "usage": { "input_tokens": 14, "output_tokens": 12 } }),
                 // The errors it can give
-                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::LIMIT_REACHED, errors::COST_NOT_COUNTED, errors::COUNTERS_UNAVAILABLE, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::INVALID_BANK_ID, errors::BANK_NOT_FOUND],
+                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::LIMIT_REACHED, errors::COST_NOT_COUNTED, errors::COUNTERS_UNAVAILABLE, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED, errors::INVALID_BANK_ID, errors::BANK_NOT_FOUND],
                 // Its tags
                 &["Gatey", "Model Calls"],
             ),
@@ -187,7 +187,7 @@ pub fn resource_docs(public_url: &str) -> Value {
                 // An example answer
                 json!({ "input_tokens": 14 }),
                 // The errors it can give
-                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE],
+                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED],
                 // Its tags
                 &["Gatey", "Model Calls"],
             ),
@@ -211,7 +211,7 @@ pub fn resource_docs(public_url: &str) -> Value {
                 // An example answer
                 json!({ "input_tokens": 14 }),
                 // The errors it can give
-                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::INVALID_BANK_ID, errors::BANK_NOT_FOUND],
+                &[errors::NO_TOKEN, errors::TOKEN_REJECTED, errors::OBP_API_UNAVAILABLE, errors::CANNOT_USE_GATEY, errors::INVALID_REQUEST_BODY, errors::MODELS_NOT_SET_UP, errors::MODELS_UNAVAILABLE, errors::MODEL_ACCOUNT_REFUSED, errors::MODEL_PROVIDER_BUSY, errors::MODEL_PROVIDER_FAILED, errors::INVALID_BANK_ID, errors::BANK_NOT_FOUND],
                 // Its tags
                 &["Gatey", "Model Calls"],
             ),

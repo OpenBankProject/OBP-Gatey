@@ -85,6 +85,11 @@ pub fn bearer_token(authorization_header: Option<&str>) -> Result<String, Caller
 
 // Whether a bank id is one OBP could have: letters, digits, dots, hyphens and underscores, at most 255 of them
 pub fn is_valid_bank_id(bank_id: &str) -> bool {
+    // "." and ".." would make OBP-API's path climb up a level, to another endpoint
+    if bank_id == "." || bank_id == ".." {
+        // Refused
+        return false;
+    }
     // Not empty, not too long, and only the allowed characters
     !bank_id.is_empty() && bank_id.len() <= 255 && bank_id.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_'))
 }
@@ -167,6 +172,17 @@ mod tests {
         assert!(!is_valid_bank_id("../consumers"));
         // One with a query string
         assert!(!is_valid_bank_id("bank?x=1"));
+    }
+
+    // "." and ".." are refused, as they would change OBP-API's path
+    #[test]
+    fn dot_and_dot_dot_are_not_bank_ids() {
+        // The current level
+        assert!(!is_valid_bank_id("."));
+        // The level above
+        assert!(!is_valid_bank_id(".."));
+        // Dots inside an id are still fine
+        assert!(is_valid_bank_id("..."));
     }
 
     // OBP-API's answer is read, and fields Gatey does not use are ignored

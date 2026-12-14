@@ -1,6 +1,7 @@
 // Gatey's own /alive, /health and /status, in the same format as OBP-API's and OBP-Bank-Node's, so the same monitoring (Senti included) works on all of them.
 // /alive answers true. /health is liveness: {"status":"ok"} whenever the process answers, touching nothing else.
 // /status is readiness: instance details and one check per dependency; HTML by default, JSON when the request accepts application/json, and 503 when an essential check is not ok.
+// The public /status names no internal address or error; /monitoring/status, on the loopback monitoring listener, gives them, and the log has them too.
 // The essential dependencies are OBP-API, without which Gatey cannot identify a caller or decide anything, and Redis, without which it cannot check a limit.
 // The model provider is shown too: disabled when no Anthropic API key is set. It is not called, so /status costs nothing.
 // None of the three needs a login, and every answer tells caches not to store it.
@@ -153,22 +154,71 @@ pub struct StatusReport {
     pub checks: Checks,
 }
 
-// GET /status: run the checks and answer with HTML or JSON
+// The full /status report, for the loopback monitoring listener only
+pub fn monitoring_router(state: StatusState) -> Router {
+    // One GET route
+    Router::new().route("/monitoring/status", get(monitoring_status)).with_state(state)
+}
+
+// GET /status on the public port: no internal addresses or error text, which go to the log
 async fn status(State(state): State<StatusState>, headers: HeaderMap) -> Response {
-    // Run every check
-    let report = run_checks(&state).await;
+    // Run every check, then keep the details out of the answer
+    let report = public_report(run_checks(&state).await);
+    // As HTML or JSON
+    status_answer(&report, &headers)
+}
+
+// GET /monitoring/status: the same checks, with every detail
+async fn monitoring_status(State(state): State<StatusState>, headers: HeaderMap) -> Response {
+    // Run every check and answer with all of it
+    status_answer(&run_checks(&state).await, &headers)
+}
+
+// The report without anything about Gatey's surroundings; each failure is logged in full
+fn public_report(mut report: StatusReport) -> StatusReport {
+    // Each check in turn, by name
+    for (name, check) in [("OBP-API", &mut report.checks.obp_api), ("Redis", &mut report.checks.redis), ("the model provider", &mut report.checks.model_provider)] {
+        // A failure's detail is for whoever runs Gatey
+        if check.status == "fail" || check.status == "warn" {
+            // Logged in full
+            tracing::warn!(detail = %check.detail, "The status check of {name} did not pass");
+        }
+        // A plain sentence in its place
+        check.detail = public_detail(name, check.status);
+    }
+    // The rest is as other OBP apps show it
+    report
+}
+
+// What the public /status says about one check, naming no address or error
+fn public_detail(name: &str, status: &str) -> String {
+    // By how the check went
+    match (name, status) {
+        // Model calls are set up
+        ("the model provider", "ok") => "Model calls are set up.".to_string(),
+        // No key, on purpose
+        ("the model provider", _) => "Model calls are off, because no Anthropic API key is set.".to_string(),
+        // OBP-API or Redis answered
+        (_, "ok") => format!("{name} answered."),
+        // OBP-API or Redis did not
+        _ => format!("Gatey could not reach {name}. The details are in Gatey's log."),
+    }
+}
+
+// The report as HTML or JSON, with 503 when an essential check is not ok
+fn status_answer(report: &StatusReport, headers: &HeaderMap) -> Response {
     // 200 when all essential checks are ok, 503 otherwise, as OBP-API does
     let status_code = if report.status == "ok" { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     // A caller that asks for JSON gets JSON
-    if prefers_json(&headers) {
+    if prefers_json(headers) {
         // The report as pretty JSON
-        let body = serde_json::to_string_pretty(&report).unwrap_or_default();
+        let body = serde_json::to_string_pretty(report).unwrap_or_default();
         // Send it, uncached
         json_response(status_code, body)
     // Everyone else, such as a browser, gets HTML
     } else {
         // The report as an HTML page, uncached
-        (status_code, [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html(&report)).into_response()
+        (status_code, [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html(report)).into_response()
     }
 }
 
@@ -409,5 +459,74 @@ mod tests {
     fn html_special_characters_are_escaped() {
         // Escape something that looks like a tag
         assert_eq!(escape_html("<b>\"x\" & y</b>"), "&lt;b&gt;&quot;x&quot; &amp; y&lt;/b&gt;");
+    }
+
+    // A state whose OBP-API and Redis cannot be reached, at addresses the tests look for
+    fn unreachable_state() -> StatusState {
+        // Nothing listens on port 1
+        StatusState(Arc::new(StatusInner {
+            // An internal-looking OBP-API
+            obp_api_host: "http://127.0.0.1:1".to_string(),
+            // Public, so it may be shown
+            public_url: "https://gatey.example.com".to_string(),
+            // Any id
+            instance_id: "test".to_string(),
+            // Now
+            started_at: Instant::now(),
+            // Redis at the same unreachable port
+            redis_client: redis::Client::open("redis://127.0.0.1:1").ok(),
+            // A key is set
+            anthropic_api_key_set: true,
+            // An internal-looking model provider
+            anthropic_url: "http://anthropic-proxy.internal:8080".to_string(),
+        }))
+    }
+
+    // GET a path from a router as JSON, and its body as text
+    async fn get_text(app: Router, uri: &str) -> String {
+        // Reading the body
+        use http_body_util::BodyExt;
+        // Sending one request
+        use tower::ServiceExt;
+        // A request that asks for JSON
+        let request = axum::http::Request::get(uri).header(header::ACCEPT, "application/json").body(axum::body::Body::empty()).expect("a request");
+        // The router's answer
+        let response = app.oneshot(request).await.expect("an answer");
+        // Its body, all of it
+        let bytes = response.into_body().collect().await.expect("a body").to_bytes();
+        // As text
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    // The public /status keeps the build details but names no internal address or error
+    #[tokio::test]
+    async fn the_public_status_names_no_internal_address() {
+        // The public answer
+        let body = get_text(router(unreachable_state()), "/status").await;
+        // Neither OBP-API's and Redis's address nor the model provider's
+        assert!(!body.contains("127.0.0.1") && !body.contains("anthropic-proxy.internal"), "{body}");
+        // No error text from reqwest or Redis
+        assert!(!body.to_lowercase().contains("refused"), "{body}");
+        // As JSON
+        let report: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        // The overall status, version, commit, branch and dirty flag are there
+        assert_eq!(report["status"], "degraded");
+        // The version
+        assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+        // The build details
+        assert!(report["git_commit"].is_string() && report["git_branch"].is_string() && report["git_dirty"].is_boolean());
+        // A plain sentence in place of the failure
+        assert_eq!(report["checks"]["obp_api"]["detail"], "Gatey could not reach OBP-API. The details are in Gatey's log.");
+    }
+
+    // The monitoring /status keeps the details
+    #[tokio::test]
+    async fn the_monitoring_status_keeps_the_details() {
+        // The full answer
+        let body = get_text(monitoring_router(unreachable_state()), "/monitoring/status").await;
+        // OBP-API's address, in its failure
+        assert!(body.contains("http://127.0.0.1:1/obp/v5.1.0/root"), "{body}");
+        // And the model provider's
+        assert!(body.contains("anthropic-proxy.internal"), "{body}");
     }
 }
