@@ -26,6 +26,8 @@ use serde::Serialize;
 
 // How long a check waits for an answer before calling it a failure
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+// How long the checks' result is kept, so many hits on /status make one check
+const CHECKS_KEPT_FOR: Duration = Duration::from_secs(5);
 
 // What /status needs to know about this run of Gatey
 #[derive(Clone)]
@@ -47,6 +49,8 @@ struct StatusInner {
     anthropic_api_key_set: bool,
     // Where the Anthropic API is
     anthropic_url: String,
+    // The last checks' report and when it was made; held while checking, so others wait for it
+    last_report: tokio::sync::Mutex<Option<(Instant, StatusReport)>>,
 }
 
 // Ways to build a StatusState
@@ -69,6 +73,8 @@ impl StatusState {
             anthropic_api_key_set: settings.anthropic_api_key.is_some(),
             // The Anthropic address
             anthropic_url: settings.anthropic_url.clone(),
+            // Not checked yet
+            last_report: tokio::sync::Mutex::new(None),
         }))
     }
 }
@@ -108,7 +114,7 @@ async fn health() -> Response {
 }
 
 // One check: ok, warn, fail or disabled, and what was seen
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Check {
     // How the check went
     pub status: &'static str,
@@ -117,7 +123,7 @@ pub struct Check {
 }
 
 // The essential checks: any that is not ok makes /status answer 503
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Checks {
     // OBP-API answers its v5.1.0 root
     pub obp_api: Check,
@@ -128,7 +134,7 @@ pub struct Checks {
 }
 
 // The whole /status report
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct StatusReport {
     // ok when every essential check is ok, otherwise degraded
     pub status: &'static str,
@@ -163,7 +169,7 @@ pub fn monitoring_router(state: StatusState) -> Router {
 // GET /status on the public port: no internal addresses or error text, which go to the log
 async fn status(State(state): State<StatusState>, headers: HeaderMap) -> Response {
     // Run every check, then keep the details out of the answer
-    let report = public_report(run_checks(&state).await);
+    let report = public_report(recent_checks(&state).await);
     // As HTML or JSON
     status_answer(&report, &headers)
 }
@@ -171,7 +177,28 @@ async fn status(State(state): State<StatusState>, headers: HeaderMap) -> Respons
 // GET /monitoring/status: the same checks, with every detail
 async fn monitoring_status(State(state): State<StatusState>, headers: HeaderMap) -> Response {
     // Run every check and answer with all of it
-    status_answer(&run_checks(&state).await, &headers)
+    status_answer(&recent_checks(&state).await, &headers)
+}
+
+// The checks' report, made again only when the last one is older than five seconds
+async fn recent_checks(state: &StatusState) -> StatusReport {
+    // One check at a time: a hit during a check waits for it and uses its report
+    let mut last_report = state.0.last_report.lock().await;
+    // A recent report, if there is one
+    if let Some((_, report)) = last_report.as_ref().filter(|(checked_at, _)| checked_at.elapsed() < CHECKS_KEPT_FOR) {
+        // A copy of it
+        let mut report = report.clone();
+        // With the uptime now
+        report.uptime_seconds = state.0.started_at.elapsed().as_secs();
+        // Used
+        return report;
+    }
+    // Check now
+    let report = run_checks(state).await;
+    // Kept for the next hits
+    *last_report = Some((Instant::now(), report.clone()));
+    // The new report
+    report
 }
 
 // The report without anything about Gatey's surroundings; each failure is logged in full
@@ -464,9 +491,15 @@ mod tests {
     // A state whose OBP-API and Redis cannot be reached, at addresses the tests look for
     fn unreachable_state() -> StatusState {
         // Nothing listens on port 1
+        state_with_obp_api_at("http://127.0.0.1:1")
+    }
+
+    // A state whose OBP-API is at this address, and whose Redis cannot be reached
+    fn state_with_obp_api_at(obp_api_host: &str) -> StatusState {
+        // Built by hand, as the settings would
         StatusState(Arc::new(StatusInner {
             // An internal-looking OBP-API
-            obp_api_host: "http://127.0.0.1:1".to_string(),
+            obp_api_host: obp_api_host.to_string(),
             // Public, so it may be shown
             public_url: "https://gatey.example.com".to_string(),
             // Any id
@@ -479,6 +512,8 @@ mod tests {
             anthropic_api_key_set: true,
             // An internal-looking model provider
             anthropic_url: "http://anthropic-proxy.internal:8080".to_string(),
+            // Not checked yet
+            last_report: tokio::sync::Mutex::new(None),
         }))
     }
 
@@ -528,5 +563,42 @@ mod tests {
         assert!(body.contains("http://127.0.0.1:1/obp/v5.1.0/root"), "{body}");
         // And the model provider's
         assert!(body.contains("anthropic-proxy.internal"), "{body}");
+    }
+
+    // Two hits on /status within five seconds make one check of OBP-API
+    #[tokio::test]
+    async fn two_status_hits_make_one_check() {
+        // Counting the checks the fake is sent
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // The count, shared with the fake
+        let checks = Arc::new(AtomicUsize::new(0));
+        // The fake's copy
+        let counted = checks.clone();
+        // A fake OBP-API whose root counts every check
+        let fake_obp_api = Router::new().route(
+            // OBP-API's root, as the check asks it
+            "/obp/v5.1.0/root",
+            // Count, and answer
+            get(move || async move {
+                // One more check
+                counted.fetch_add(1, Ordering::SeqCst);
+                // Any success will do
+                "{}"
+            }),
+        );
+        // Listen on any free port
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        // The fake's address
+        let fake_host = format!("http://{}", listener.local_addr().expect("an address"));
+        // Serve the fake in the background
+        tokio::spawn(async move { axum::serve(listener, fake_obp_api).await.expect("the fake serves") });
+        // A state whose OBP-API is the fake
+        let state = state_with_obp_api_at(&fake_host);
+        // Two hits, on the public page and the monitoring page
+        get_text(router(state.clone()), "/status").await;
+        // The second
+        get_text(monitoring_router(state), "/monitoring/status").await;
+        // OBP-API was checked once
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
     }
 }
